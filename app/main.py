@@ -4,9 +4,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi import HTTPException
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import SQLAlchemyError
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from .core.config import settings
+from .db import engine
 from .core.limiter import limiter
 from .api.auth import router as auth_router
 from .api.sources import router as sources_router
@@ -61,4 +64,27 @@ app.include_router(notifications_router)
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "environment": settings.environment}
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+            if settings.environment.lower() in {"prod", "production"}:
+                if engine.dialect.name != "postgresql":
+                    raise RuntimeError("Production database is not PostgreSQL")
+                inspector = inspect(connection)
+                if not inspector.has_table("alembic_version") or not inspector.has_table("users"):
+                    raise RuntimeError("Database migrations are not initialized")
+    except (SQLAlchemyError, RuntimeError):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "environment": settings.environment,
+                "database": "unavailable_or_uninitialized",
+            },
+        )
+    return {
+        "status": "ok",
+        "environment": settings.environment,
+        "database": "ready",
+        "database_type": engine.dialect.name,
+    }

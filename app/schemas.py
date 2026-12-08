@@ -110,8 +110,9 @@ class ApprovalDecision(BaseModel):
 
 class MediaUpdate(BaseModel):
     post_id: uuid.UUID | None = None
-    position: int = Field(ge=0)
-    usage_permissions: str = Field(min_length=1, max_length=2000)
+    position: int | None = Field(default=None, ge=0)
+    usage_permissions: str | None = Field(default=None, min_length=1, max_length=2000)
+    file_name: str | None = Field(default=None, min_length=1, max_length=255)
 
 
 class MediaOrderUpdate(BaseModel):

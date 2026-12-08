@@ -4,7 +4,7 @@ FastAPI backend, SQLAlchemy models/migrations, private media service, and Celery
 
 ## Deploy on Render
 
-Create a Blueprint from this repository using `render.yaml`. Set the requested `DATABASE_URL` to the PostgreSQL database you intend to use; the container applies Alembic migrations before starting. The Blueprint sets the production Vercel origin for CORS and OAuth redirects. Add a private S3-compatible bucket in the requested `S3_*` environment variables before relying on uploaded media, because Render's local container filesystem is temporary. Keep `META_PUBLISHING_ENABLED=false` until a real authorized Page is ready for a controlled test.
+Create or sync the Render Blueprint from `tunguyenxuan306/content-hunter-be` using `render.yaml`. Use the existing `content-hunter-be` service name and set its `DATABASE_URL` to the intended PostgreSQL database; the container applies Alembic migrations before starting. The Blueprint sets `ENVIRONMENT=production` and the production Vercel origin for CORS and OAuth redirects. Add a private S3-compatible bucket in the requested `S3_*` environment variables before relying on uploaded media, because Render's local container filesystem is temporary. Keep `META_PUBLISHING_ENABLED=false` until a real authorized Page is ready for a controlled test.
 
 The API container applies Alembic migrations before starting. Verify `/api/health`, then confirm the migration and service logs in Render. Do not commit `.env`, database files, media, or credentials.
 

@@ -3,9 +3,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from PIL import Image
 from fastapi.testclient import TestClient
+import pytest
 from app.main import app
+from app.core.config import settings
 from app.db import SessionLocal
 from app.models import Page, User
+from app.services.storage import PersistentStorageUnavailable, _client
 
 client = TestClient(app)
 
@@ -137,13 +140,38 @@ def test_media_upload_preview_metadata_duplicate_and_permission():
     assert asset["height"] == 16
     assert asset["permission_status"] == "PERMITTED"
     assert client.get(asset["thumbnail_url"], headers=headers).status_code == 200
+    renamed = client.patch(f"/api/media/{asset['id']}", headers=headers, json={"file_name": "../renamed.png"})
+    assert renamed.status_code == 200
+    assert renamed.json()["file_name"] == "renamed.png"
+    other_buffer = io.BytesIO()
+    Image.new("RGB", (24, 16), color="red").save(other_buffer, format="PNG")
+    other = client.post(
+        "/api/media/upload", headers=headers, data=fields,
+        files={"file": ("another.png", other_buffer.getvalue(), "image/png")},
+    )
+    assert other.status_code == 201
     duplicate = client.post("/api/media/upload", headers=headers, data=fields, files={"file": ("again.png", image, "image/png")})
     assert duplicate.status_code == 409
-    listing = client.get("/api/media", headers=headers)
+    listing = client.get("/api/media?media_type=image&sort=name", headers=headers)
     assert listing.status_code == 200
+    assert listing.json()["total"] == 2
+    assert [item["file_name"] for item in listing.json()["items"]] == ["another.png", "renamed.png"]
+    videos = client.get("/api/media?media_type=video", headers=headers)
+    assert videos.status_code == 200
+    assert videos.json()["total"] == 0
+    matching = client.get("/api/media?search=renamed", headers=headers)
+    assert matching.json()["total"] == 1
     assert listing.json()["storage_usage_bytes"] >= len(image)
     removed = client.delete(f"/api/media/{asset['id']}", headers=headers)
     assert removed.status_code == 204
+    assert client.delete(f"/api/media/{other.json()['id']}", headers=headers).status_code == 204
+
+
+def test_production_media_storage_does_not_fall_back_to_ephemeral_disk(monkeypatch):
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "s3_bucket", "")
+    with pytest.raises(PersistentStorageUnavailable):
+        _client()
 
 
 def test_post_media_order_updates_relationship_and_version():

@@ -1,6 +1,7 @@
 from cryptography.fernet import Fernet
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from urllib.parse import urlparse
 
 
 class Settings(BaseSettings):
@@ -49,6 +50,11 @@ class Settings(BaseSettings):
             return self
         if self.jwt_secret == "change-this-in-production" or len(self.jwt_secret) < 32:
             raise ValueError("Production requires a unique JWT_SECRET with at least 32 characters.")
+        if not self.database_url.startswith("postgresql+psycopg://"):
+            raise ValueError("Production requires DATABASE_URL to point to PostgreSQL via psycopg.")
+        redis_host = urlparse(self.redis_url).hostname
+        if not redis_host or redis_host.lower() in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("Production requires REDIS_URL to point to the configured Redis service.")
         meta_configured = any((self.meta_app_id, self.meta_app_secret, self.meta_redirect_uri))
         if meta_configured:
             if not all((self.meta_app_id, self.meta_app_secret, self.meta_redirect_uri)):

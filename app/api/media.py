@@ -1,16 +1,18 @@
 import hashlib
 import re
 import uuid
+from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from ..core.auth import get_current_user, require_roles
 from ..core.config import settings
 from ..db import get_db
 from ..models import MediaAsset, Post
 from ..schemas import MediaOrderUpdate, MediaUpdate
-from ..services.storage import delete_media_objects, inspect_media, read_media, save_media
+from ..services.storage import PersistentStorageUnavailable, delete_media_objects, inspect_media, read_media, save_media
 
 router = APIRouter(prefix="/api/media", tags=["media"])
 
@@ -35,9 +37,18 @@ def _asset_json(asset: MediaAsset) -> dict:
     }
 
 
+def _safe_file_name(value: str) -> str:
+    name = re.sub(r"[\x00-\x1f\x7f]", "", value.replace("\\", "/").rsplit("/", 1)[-1]).strip()
+    if not name or name in {".", ".."}:
+        raise HTTPException(422, "File name is invalid")
+    return name[:255]
+
+
 @router.get("")
 def list_media(
     search: str | None = None,
+    media_type: Literal["all", "image", "video"] = "all",
+    sort: Literal["newest", "oldest", "name"] = "newest",
     page: int = 1,
     page_size: int = 30,
     db: Session = Depends(get_db),
@@ -48,8 +59,18 @@ def list_media(
     query = db.query(MediaAsset).filter(MediaAsset.is_deleted.is_(False))
     if search:
         query = query.filter(MediaAsset.file_name.ilike(f"%{search.strip()}%"))
+    if media_type == "image":
+        query = query.filter(MediaAsset.mime_type.like("image/%"))
+    elif media_type == "video":
+        query = query.filter(MediaAsset.mime_type.like("video/%"))
     total = query.count()
-    assets = query.order_by(MediaAsset.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    if sort == "oldest":
+        ordering = (MediaAsset.created_at.asc(), MediaAsset.id.asc())
+    elif sort == "name":
+        ordering = (func.lower(MediaAsset.file_name).asc(), MediaAsset.created_at.desc(), MediaAsset.id.asc())
+    else:
+        ordering = (MediaAsset.created_at.desc(), MediaAsset.id.desc())
+    assets = query.order_by(*ordering).offset((page - 1) * page_size).limit(page_size).all()
     usage = db.query(MediaAsset).filter(MediaAsset.is_deleted.is_(False)).with_entities(
         func.coalesce(func.sum(MediaAsset.size_bytes), 0)
     ).scalar()
@@ -79,9 +100,12 @@ async def upload_media(
     if len(data) > settings.max_upload_bytes:
         raise HTTPException(413, "Image exceeds the configured upload limit")
     try:
-        mime_type, extension, width, height, thumbnail = inspect_media(data, file.content_type or "")
+        mime_type, extension, width, height, thumbnail = await run_in_threadpool(
+            inspect_media, data, file.content_type or ""
+        )
     except ValueError as exc:
         raise HTTPException(415, str(exc)) from exc
+    file_name = _safe_file_name(file.filename or f"upload{extension}")
     digest = hashlib.sha256(data).hexdigest()
     duplicate = db.query(MediaAsset).filter_by(sha256=digest, is_deleted=False).first()
     if duplicate:
@@ -89,12 +113,15 @@ async def upload_media(
     post = db.get(Post, post_id) if post_id else None
     if post_id and (not post or post.deleted_at):
         raise HTTPException(404, "Post not found")
-    object_key, thumbnail_key = save_media(data, mime_type, thumbnail)
+    try:
+        object_key, thumbnail_key = await run_in_threadpool(save_media, data, mime_type, thumbnail)
+    except PersistentStorageUnavailable as exc:
+        raise HTTPException(503, "Persistent media storage is not configured.") from exc
     asset = MediaAsset(
         post_id=post.id if post else None,
         object_key=object_key,
         thumbnail_key=thumbnail_key,
-        file_name=re.sub(r"[\x00-\x1f\x7f]", "", (file.filename or f"upload{extension}").replace("\\", "/").rsplit("/", 1)[-1])[:255],
+        file_name=file_name,
         mime_type=mime_type,
         size_bytes=len(data),
         sha256=digest,
@@ -105,11 +132,11 @@ async def upload_media(
         usage_permissions=usage_permissions,
         position=len(post.media_asset_ids or []) if post else 0,
     )
-    db.add(asset)
-    db.flush()
-    if post:
-        post.media_asset_ids = list(post.media_asset_ids or []) + [str(asset.id)]
     try:
+        db.add(asset)
+        db.flush()
+        if post:
+            post.media_asset_ids = list(post.media_asset_ids or []) + [str(asset.id)]
         db.commit()
         db.refresh(asset)
     except IntegrityError:
@@ -131,18 +158,30 @@ def update_media(asset_id: uuid.UUID, payload: MediaUpdate, db: Session = Depend
     asset = db.get(MediaAsset, asset_id)
     if not asset or asset.is_deleted:
         raise HTTPException(404, "Media asset not found")
-    if payload.post_id:
-        post = db.get(Post, payload.post_id)
-        if not post or post.deleted_at:
-            raise HTTPException(404, "Post not found")
-        previous = db.get(Post, asset.post_id) if asset.post_id else None
-        if previous and previous.id != post.id:
-            previous.media_asset_ids = [item for item in previous.media_asset_ids if str(item) != str(asset.id)]
-        if str(asset.id) not in [str(item) for item in post.media_asset_ids or []]:
-            post.media_asset_ids = list(post.media_asset_ids or []) + [str(asset.id)]
-        asset.post_id = post.id
-    asset.position = payload.position
-    asset.usage_permissions = payload.usage_permissions
+    if not payload.model_fields_set:
+        raise HTTPException(422, "At least one media field must be updated")
+    if "post_id" in payload.model_fields_set:
+        if payload.post_id is None:
+            previous = db.get(Post, asset.post_id) if asset.post_id else None
+            if previous:
+                previous.media_asset_ids = [item for item in previous.media_asset_ids if str(item) != str(asset.id)]
+            asset.post_id = None
+        else:
+            post = db.get(Post, payload.post_id)
+            if not post or post.deleted_at:
+                raise HTTPException(404, "Post not found")
+            previous = db.get(Post, asset.post_id) if asset.post_id else None
+            if previous and previous.id != post.id:
+                previous.media_asset_ids = [item for item in previous.media_asset_ids if str(item) != str(asset.id)]
+            if str(asset.id) not in [str(item) for item in post.media_asset_ids or []]:
+                post.media_asset_ids = list(post.media_asset_ids or []) + [str(asset.id)]
+            asset.post_id = post.id
+    if payload.position is not None:
+        asset.position = payload.position
+    if payload.usage_permissions is not None:
+        asset.usage_permissions = payload.usage_permissions
+    if payload.file_name is not None:
+        asset.file_name = _safe_file_name(payload.file_name)
     db.commit()
     db.refresh(asset)
     return _asset_json(asset)
@@ -155,7 +194,10 @@ def delete_media(asset_id: uuid.UUID, db: Session = Depends(get_db), user=Depend
         raise HTTPException(404, "Media asset not found")
     if asset.post_id:
         raise HTTPException(409, "Remove this image from its post before deleting it")
-    delete_media_objects(asset.object_key, asset.thumbnail_key)
+    try:
+        delete_media_objects(asset.object_key, asset.thumbnail_key)
+    except PersistentStorageUnavailable as exc:
+        raise HTTPException(503, "Persistent media storage is not configured.") from exc
     asset.is_deleted = True
     db.commit()
 
@@ -172,6 +214,8 @@ def get_media_file(asset_id: uuid.UUID, variant: str, db: Session = Depends(get_
     object_key = asset.object_key if variant == "file" else asset.thumbnail_key
     try:
         data = read_media(object_key)
+    except PersistentStorageUnavailable as exc:
+        raise HTTPException(503, "Persistent media storage is not configured.") from exc
     except FileNotFoundError as exc:
         raise HTTPException(404, "Stored media object is missing") from exc
     content_type = asset.mime_type if variant == "file" else "image/webp"

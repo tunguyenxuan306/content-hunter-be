@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: content-hunter-api
+    name: content-hunter-be
     runtime: docker
     region: singapore
     plan: 0.5c-512mb
@@ -57,7 +57,7 @@ services:
         value: production
       - key: DATABASE_URL
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: DATABASE_URL
       - key: REDIS_URL
@@ -67,42 +67,42 @@ services:
           property: connectionString
       - key: JWT_SECRET
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: JWT_SECRET
       - key: CREDENTIAL_ENCRYPTION_KEY
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: CREDENTIAL_ENCRYPTION_KEY
       - key: META_APP_ID
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: META_APP_ID
       - key: META_APP_SECRET
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: META_APP_SECRET
       - key: S3_ENDPOINT_URL
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: S3_ENDPOINT_URL
       - key: S3_ACCESS_KEY
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: S3_ACCESS_KEY
       - key: S3_SECRET_KEY
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: S3_SECRET_KEY
       - key: S3_BUCKET
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: S3_BUCKET
       - key: META_PUBLISHING_ENABLED
@@ -121,7 +121,7 @@ services:
         value: production
       - key: DATABASE_URL
         fromService:
-          name: content-hunter-api
+          name: content-hunter-be
           type: web
           envVarKey: DATABASE_URL
       - key: REDIS_URL

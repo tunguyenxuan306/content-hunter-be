@@ -326,14 +326,23 @@ def test_token_vault_encrypts_and_rejects_bad_ciphertext(monkeypatch):
 def test_production_configuration_rejects_placeholder_signing_secret_and_bad_meta_key():
     with pytest.raises(ValueError, match="JWT_SECRET"):
         AppSettings(environment="production", jwt_secret="change-this-in-production")
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        AppSettings(
+            environment="production",
+            jwt_secret="unique-production-signing-secret-that-is-long-enough",
+            _env_file=None,
+        )
     with pytest.raises(ValueError, match="Fernet"):
         AppSettings(
             environment="production",
             jwt_secret="unique-production-signing-secret-that-is-long-enough",
+            database_url="postgresql://db.example.com/content_hunter",
+            redis_url="redis://redis.example.com:6379/0",
             meta_app_id="app-id",
             meta_app_secret="app-secret",
             meta_redirect_uri="https://example.com/api/facebook/oauth/callback",
             credential_encryption_key="not-a-fernet-key",
+            _env_file=None,
         )
 
 
