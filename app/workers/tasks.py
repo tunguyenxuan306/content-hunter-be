@@ -1,0 +1,562 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+from sqlalchemy import and_, update
+from sqlalchemy.orm import Session
+from ..core.config import settings
+from ..db import SessionLocal
+from ..integrations.meta import (
+    MetaAPIError,
+    PublishMedia,
+    PublishingDisabled,
+    create_publisher,
+)
+from ..models import (
+    ConnectedAccount,
+    ScanJob,
+    Source,
+    Page,
+    Post,
+    PublishLog,
+    ScheduledPost,
+    SchedulingSettings,
+)
+from ..services.notifications import audit, notify_user
+from ..services.scheduling import as_aware_utc, auto_schedule_approved, publication_snapshot
+from ..services.storage import read_media
+from ..services.token_vault import TokenVaultError, decrypt_credentials
+from ..services.source_adapters import collect_meta_page
+from .celery_app import celery_app
+
+
+def _safe_payload(payload: dict) -> dict:
+    if isinstance(payload, dict):
+        return {
+            key: "[redacted]" if key.lower() in {
+                "access_token", "token", "appsecret_proof", "client_secret", "fb_exchange_token",
+            } else _safe_payload(value)
+            for key, value in payload.items()
+        }
+    if isinstance(payload, list):
+        return [_safe_payload(value) for value in payload]
+    return payload
+
+
+def _finish_failure(
+    db: Session,
+    schedule: ScheduledPost,
+    post: Post | None,
+    page: Page | None,
+    attempt: PublishLog,
+    *,
+    code: str,
+    message: str,
+    ambiguous: bool,
+    response: dict | None = None,
+) -> None:
+    now = datetime.now(timezone.utc)
+    if ambiguous:
+        schedule.status = "UNKNOWN"
+        if post:
+            post.status = "UNKNOWN"
+        attempt.status = "UNKNOWN"
+    else:
+        schedule.status = "FAILED"
+        if post:
+            post.status = "FAILED"
+        attempt.status = "FAILED"
+    attempt.error_code = code[:255]
+    attempt.error_message = message[:2000]
+    attempt.api_response = _safe_payload(response or {})
+    schedule.claim_token = None
+    schedule.claimed_at = None
+    owner_id = schedule.owner_user_id or (page.owner_user_id if page else None)
+    notification_type = "reconciliation" if ambiguous else "publish_failed"
+    message_key = "workspace.publishing.needsReconciliation" if ambiguous else "workspace.publishing.failed"
+    notify_user(
+        db,
+        owner_id,
+        notification_type,
+        message_key,
+        {"error_code": code, "scheduled_at": schedule.scheduled_at.isoformat()},
+        entity_id=schedule.id,
+        dedupe_key=f"publishing-result:{schedule.id}:{attempt.attempt_id}",
+    )
+    if code in {"190", "FACEBOOK_AUTHORIZATION_EXPIRED"} and page:
+        page.connection_status = "EXPIRED"
+        page.is_connected = False
+        page.is_selected = False
+        notify_user(
+            db, page.owner_user_id, "authorization_expired", "workspace.publishing.authorizationExpired",
+            {"page_name": page.name}, entity_id=page.id,
+            dedupe_key=f"meta-expired:{page.id}:{attempt.attempt_id}",
+        )
+    elif code in {"200", "10", "FACEBOOK_PERMISSION_MISSING", "FACEBOOK_PAGE_TASK_MISSING"} and page:
+        page.connection_status = "ERROR"
+        page.is_connected = False
+        page.is_selected = False
+    audit(db, owner_id, "publishing_attempt_ambiguous" if ambiguous else "publishing_attempt_failed", "publish_attempt", attempt.attempt_id, {
+        "schedule_id": str(schedule.id),
+        "error_code": code,
+        "at": now.isoformat(),
+    })
+
+
+def _claim_schedule(db: Session, schedule_id: UUID | None = None) -> tuple[ScheduledPost, Post | None, Page | None, PublishLog] | None:
+    now = datetime.now(timezone.utc)
+    query = db.query(ScheduledPost.id).filter(
+        ScheduledPost.status == "QUEUED",
+        ScheduledPost.scheduled_at <= now,
+    )
+    if schedule_id:
+        query = query.filter(ScheduledPost.id == schedule_id)
+    candidate_ids = [row[0] for row in query.order_by(ScheduledPost.scheduled_at.asc()).limit(1).all()]
+    if not candidate_ids:
+        return None
+    target_id = candidate_ids[0]
+    claim_token = uuid4().hex
+    claimed = db.execute(
+        update(ScheduledPost)
+        .where(
+            ScheduledPost.id == target_id,
+            ScheduledPost.status == "QUEUED",
+            ScheduledPost.scheduled_at <= now,
+        )
+        .values(
+            status="PUBLISHING",
+            claim_token=claim_token,
+            claimed_at=now,
+            attempt_count=ScheduledPost.attempt_count + 1,
+        )
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        return None
+    schedule = db.get(ScheduledPost, target_id)
+    post = db.get(Post, schedule.post_id) if schedule else None
+    page = db.get(Page, schedule.page_id) if schedule else None
+    attempt_number = schedule.attempt_count
+    attempt = PublishLog(
+        post_id=schedule.post_id,
+        page_id=schedule.page_id,
+        scheduled_post_id=schedule.id,
+        attempt_number=attempt_number,
+        idempotency_key=f"schedule:{schedule.id}:attempt:{attempt_number}",
+        scheduled_at=schedule.scheduled_at,
+        status="PUBLISHING",
+        retry_count=max(0, attempt_number - 1),
+    )
+    db.add(attempt)
+    if post and post.status == "SCHEDULED":
+        post.status = "PUBLISHING"
+    db.commit()
+    db.refresh(schedule)
+    db.refresh(attempt)
+    return schedule, post, page, attempt
+
+
+def _process_schedule(schedule_id: UUID | None = None) -> bool:
+    db: Session = SessionLocal()
+    try:
+        claimed = _claim_schedule(db, schedule_id)
+        if not claimed:
+            return False
+        schedule, post, page, attempt = claimed
+        if not post or post.deleted_at or post.status != "PUBLISHING":
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="POST_NOT_PUBLISHABLE",
+                message="The scheduled post is missing, deleted, or no longer publishable.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        if not page or not page.is_selected or not page.is_connected or page.connection_status != "CONNECTED":
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="FACEBOOK_PAGE_NOT_CONNECTED",
+                message="The selected Facebook Page is disconnected or no longer authorized.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        settings_row = db.query(SchedulingSettings).filter_by(user_id=page.owner_user_id).first()
+        if settings_row and settings_row.publishing_paused:
+            schedule.status = "QUEUED"
+            schedule.scheduled_at = datetime.now(timezone.utc) + timedelta(seconds=30)
+            schedule.claim_token = None
+            schedule.claimed_at = None
+            if post:
+                post.status = "SCHEDULED"
+            attempt.status = "CANCELLED"
+            attempt.error_code = "PUBLISHING_PAUSED"
+            attempt.error_message = "Publishing was paused before this job reached Meta."
+            db.commit()
+            return False
+        account = db.get(ConnectedAccount, page.token_reference) if page.token_reference else None
+        if not account or account.user_id != page.owner_user_id:
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="FACEBOOK_TOKEN_MISSING",
+                message="No authorized Page token is available. Reconnect the Facebook account.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        if account.expires_at and as_aware_utc(account.expires_at) <= datetime.now(timezone.utc):
+            page.connection_status = "EXPIRED"
+            page.is_connected = False
+            page.is_selected = False
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="FACEBOOK_AUTHORIZATION_EXPIRED",
+                message="Facebook authorization has expired. Reconnect the account before publishing.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        permissions = set(account.granted_permissions or [])
+        if not {"pages_show_list", "pages_manage_posts"}.issubset(permissions):
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="FACEBOOK_PERMISSION_MISSING",
+                message="The connected account is missing Page publishing permissions.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        if not set(page.tasks or []).intersection({"CREATE_CONTENT", "MANAGE"}):
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="FACEBOOK_PAGE_TASK_MISSING",
+                message="The connected account no longer has permission to create Page content.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        try:
+            credentials = decrypt_credentials(account.encrypted_credentials)
+            page_token = credentials.get("page_tokens", {}).get(page.external_id)
+            if not isinstance(page_token, str) or not page_token:
+                raise TokenVaultError("The encrypted Page token is missing")
+        except TokenVaultError:
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="FACEBOOK_TOKEN_UNAVAILABLE",
+                message="The encrypted Facebook Page token is unavailable. Reconnect the account.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        if schedule.content_snapshot is None:
+            message, media_snapshot = publication_snapshot(db, post)
+            schedule.content_snapshot = message
+            schedule.media_snapshot = media_snapshot
+            schedule.content_version = post.edit_version
+        media_items: list[PublishMedia] = []
+        try:
+            for snapshot in schedule.media_snapshot or []:
+                media_items.append(PublishMedia(
+                    file_name=snapshot["file_name"],
+                    mime_type=snapshot["mime_type"],
+                    content=read_media(snapshot["object_key"]),
+                ))
+        except (KeyError, FileNotFoundError, OSError, ValueError):
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="SCHEDULED_MEDIA_UNAVAILABLE",
+                message="A scheduled image is missing or could not be read from private storage.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        caption = schedule.content_snapshot or ""
+        if not caption.strip() and not media_items:
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="EMPTY_PUBLISH_CONTENT",
+                message="A text-only Facebook post requires content.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        db.commit()
+        try:
+            publisher = create_publisher()
+            result = asyncio.run(publisher.publish(page.external_id, page_token, caption, media_items))
+        except PublishingDisabled:
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="DEVELOPMENT_ADAPTER_DISABLED",
+                message="Development publishing is non-publishing. Configure and verify Meta authorization to publish.",
+                ambiguous=False,
+            )
+        except ValueError as exc:
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="PUBLISH_VALIDATION_FAILED",
+                message=str(exc),
+                ambiguous=False,
+            )
+        except MetaAPIError as exc:
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code=exc.code,
+                message=str(exc),
+                ambiguous=exc.ambiguous,
+                response=exc.payload,
+            )
+        except Exception as exc:
+            # An unexpected error after the network call starts may follow a successful remote write.
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="PUBLISH_OUTCOME_UNKNOWN",
+                message="The publishing worker failed after starting the Meta request; reconcile before retrying.",
+                ambiguous=True,
+                response={"exception_type": type(exc).__name__},
+            )
+        else:
+            now = datetime.now(timezone.utc)
+            schedule.status = "PUBLISHED"
+            schedule.claim_token = None
+            schedule.claimed_at = None
+            post.status = "PUBLISHED"
+            attempt.status = "PUBLISHED"
+            attempt.facebook_post_id = result.facebook_post_id
+            attempt.actual_published_at = now
+            attempt.api_response = _safe_payload(result.response)
+            page.last_checked_at = now
+            notify_user(
+                db,
+                schedule.owner_user_id or page.owner_user_id,
+                "publish_success",
+                "workspace.publishing.published",
+                {"page_name": page.name, "facebook_post_id": result.facebook_post_id},
+                entity_id=schedule.id,
+                dedupe_key=f"publish-success:{schedule.id}:{attempt.attempt_id}",
+            )
+            audit(db, schedule.owner_user_id or page.owner_user_id, "publishing_succeeded", "publish_attempt", attempt.attempt_id, {
+                "schedule_id": str(schedule.id),
+                "facebook_post_id": result.facebook_post_id,
+            })
+        db.commit()
+        return schedule.status == "PUBLISHED"
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.workers.tasks.publish_scheduled_post")
+def publish_scheduled_post(schedule_id: str):
+    return _process_schedule(UUID(schedule_id))
+
+
+@celery_app.task(name="app.workers.tasks.publish_due_posts")
+def publish_due_posts():
+    db = SessionLocal()
+    try:
+        due_ids = [
+            row[0] for row in db.query(ScheduledPost.id).filter(
+                ScheduledPost.status == "QUEUED",
+                ScheduledPost.scheduled_at <= datetime.now(timezone.utc),
+            ).order_by(ScheduledPost.scheduled_at.asc()).limit(100).all()
+        ]
+    finally:
+        db.close()
+    completed = 0
+    for schedule_id in due_ids:
+        completed += int(_process_schedule(schedule_id))
+    return {"claimed": len(due_ids), "published": completed}
+
+
+@celery_app.task(name="app.workers.tasks.auto_schedule_approved")
+def schedule_approved_posts():
+    db = SessionLocal()
+    try:
+        owner_ids = [
+            row[0] for row in db.query(SchedulingSettings.user_id).filter(
+                SchedulingSettings.auto_schedule_enabled.is_(True),
+                SchedulingSettings.publishing_paused.is_(False),
+            ).all()
+        ]
+        created = 0
+        for owner_id in owner_ids:
+            items = auto_schedule_approved(db, owner_id)
+            for item in items:
+                audit(db, owner_id, "post_auto_scheduled", "scheduled_post", item.id, {
+                    "scheduled_at": item.scheduled_at.isoformat(),
+                })
+                notify_user(
+                    db, owner_id, "scheduled", "workspace.publishing.autoScheduled",
+                    {"scheduled_at": item.scheduled_at.isoformat()},
+                    entity_id=item.id, dedupe_key=f"auto-scheduled:{item.id}",
+                )
+            db.commit()
+            created += len(items)
+        return {"scheduled": created}
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.workers.tasks.recover_stale_publish_claims")
+def recover_stale_publish_claims():
+    db = SessionLocal()
+    try:
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
+        stale = db.query(ScheduledPost).filter(
+            ScheduledPost.status == "PUBLISHING",
+            ScheduledPost.claimed_at < cutoff,
+        ).all()
+        for schedule in stale:
+            schedule.status = "NEEDS_RECONCILIATION"
+            schedule.claim_token = None
+            schedule.claimed_at = None
+            post = db.get(Post, schedule.post_id)
+            if post:
+                post.status = "NEEDS_RECONCILIATION"
+            attempt = db.query(PublishLog).filter_by(scheduled_post_id=schedule.id).order_by(
+                PublishLog.attempt_number.desc()
+            ).first()
+            if attempt and attempt.status == "PUBLISHING":
+                attempt.status = "NEEDS_RECONCILIATION"
+                attempt.error_code = "WORKER_LEASE_EXPIRED"
+                attempt.error_message = "The worker stopped while publishing; verify the Facebook Page before retrying."
+            page = db.get(Page, schedule.page_id)
+            owner_id = schedule.owner_user_id or (page.owner_user_id if page else None)
+            notify_user(
+                db, owner_id, "reconciliation", "workspace.publishing.needsReconciliation",
+                {"error_code": "WORKER_LEASE_EXPIRED"},
+                entity_id=schedule.id, dedupe_key=f"worker-lease-expired:{schedule.id}",
+            )
+        db.commit()
+        return {"needs_reconciliation": len(stale)}
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.workers.tasks.notify_upcoming_posts")
+def notify_upcoming_posts():
+    db = SessionLocal()
+    try:
+        now = datetime.now(timezone.utc)
+        soon = now + timedelta(hours=1)
+        rows = db.query(ScheduledPost).filter(
+            ScheduledPost.status == "QUEUED",
+            ScheduledPost.scheduled_at > now,
+            ScheduledPost.scheduled_at <= soon,
+            ScheduledPost.upcoming_notification_sent_at.is_(None),
+        ).all()
+        for schedule in rows:
+            notify_user(
+                db,
+                schedule.owner_user_id,
+                "upcoming",
+                "workspace.publishing.upcoming",
+                {"scheduled_at": schedule.scheduled_at.isoformat()},
+                entity_id=schedule.id,
+                dedupe_key=f"upcoming:{schedule.id}",
+            )
+            schedule.upcoming_notification_sent_at = now
+        db.commit()
+        return {"notified": len(rows)}
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.workers.tasks.scan_source_job")
+def scan_source_job(job_id: str):
+    """Collect one source through Meta Graph API and persist only new text posts."""
+    db = SessionLocal()
+    try:
+        job = db.get(ScanJob, UUID(job_id))
+        if not job:
+            return {"status": "missing_job"}
+        source = db.get(Source, job.source_id)
+        if not source or not source.enabled:
+            job.status = "BLOCKED"
+            job.error_message = "Nguồn không tồn tại hoặc đã tắt."
+            job.completed_at = datetime.now(timezone.utc)
+            db.commit()
+            return {"status": job.status}
+        job.status = "RUNNING"
+        job.error_message = None
+        db.commit()
+        try:
+            if source.source_type == "facebook_group":
+                raise RuntimeError("Không hỗ trợ quét Facebook Group.")
+            collected = asyncio.run(collect_meta_page(source, db))
+            inserted = 0
+            for item in collected:
+                exists = db.query(Post.id).filter_by(
+                    source_id=source.id, external_post_id=item["external_post_id"]
+                ).first()
+                if exists:
+                    continue
+                db.add(Post(
+                    source_id=source.id,
+                    external_post_id=item["external_post_id"],
+                    original_content=item["original_content"],
+                    source_url=item["source_url"],
+                    original_publication_date=item["original_publication_date"],
+                    status="COLLECTED",
+                    media_asset_ids=[],
+                    hashtags=[],
+                ))
+                inserted += 1
+            source.last_successful_collection = datetime.now(timezone.utc)
+            source.error_message = None
+            source.status = "CONNECTED"
+            job.status = "COMPLETED"
+            job.items_found = inserted
+        except Exception as exc:
+            source.error_message = str(exc)[:2000]
+            # PPCA and permission errors are visible without marking the source healthy.
+            job.status = "BLOCKED" if "PPCA" in str(exc) or "quyền" in str(exc).lower() else "FAILED"
+            job.error_message = str(exc)[:2000]
+            if job.status == "FAILED":
+                source.status = "ERROR"
+        job.completed_at = datetime.now(timezone.utc)
+        db.commit()
+        return {"status": job.status, "items_found": job.items_found, "error": job.error_message}
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.workers.tasks.scan_authorized_sources")
+def scan_authorized_sources():
+    """Enqueue due, enabled Page sources; actual authorization is checked by the worker."""
+    db = SessionLocal()
+    queued = 0
+    try:
+        now = datetime.now(timezone.utc)
+        sources = db.query(Source).filter(
+            Source.enabled.is_(True),
+            Source.source_type.in_(["facebook_page", "external"]),
+            Source.access_method == "meta_graph_api",
+            Source.status.notin_(["UNSUPPORTED", "DISCONNECTED"]),
+        ).all()
+        for source in sources:
+            # An external Page must not be polled until PPCA is approved. Managed
+            # Pages are still eligible because their Page tokens are separately checked.
+            if source.source_type == "external" and not settings.meta_public_page_access_enabled:
+                page_id = (source.external_id or "").strip()
+                managed = db.query(Page.id).filter(Page.external_id == page_id, Page.is_connected.is_(True)).first() if page_id else None
+                if not managed:
+                    continue
+            last = source.last_successful_collection
+            if last and (now - as_aware_utc(last)).total_seconds() < source.collection_frequency_minutes * 60:
+                continue
+            # Don't hammer the queue if a previous scan is still pending/running.
+            active = db.query(ScanJob.id).filter(
+                ScanJob.source_id == source.id, ScanJob.status.in_(["QUEUED", "RUNNING"])
+            ).first()
+            if active:
+                continue
+            job = ScanJob(source_id=source.id, status="QUEUED", items_found=0)
+            db.add(job)
+            db.flush()
+            scan_source_job.delay(str(job.id))
+            queued += 1
+        db.commit()
+        return {"queued": queued}
+    finally:
+        db.close()

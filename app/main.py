@@ -1,0 +1,64 @@
+from fastapi import FastAPI
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi import HTTPException
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from .core.config import settings
+from .core.limiter import limiter
+from .api.auth import router as auth_router
+from .api.sources import router as sources_router
+from .api.posts import router as posts_router
+from .api.scheduler import router as scheduler_router, publishing_router
+from .api.posts import approval_router
+from .api.media import router as media_router
+from .api.dashboard import router as dashboard_router
+from .api.facebook import router as facebook_router
+from .api.notifications import router as notifications_router
+
+app = FastAPI(title=settings.app_name, version="0.1.0")
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+@app.exception_handler(HTTPException)
+async def structured_http_error(request: Request, exc: HTTPException):
+    detail = exc.detail if isinstance(exc.detail, (str, dict, list)) else "Request failed"
+    code = detail.get("code", "http_error") if isinstance(detail, dict) else "http_error"
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": {"code": code, "message": detail, "status": exc.status_code}},
+        headers=exc.headers,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def structured_validation_error(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={"error": {"code": "validation_error", "message": exc.errors(), "status": 422}},
+    )
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[origin.strip() for origin in settings.cors_origins.split(",")],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(auth_router)
+app.include_router(sources_router)
+app.include_router(posts_router)
+app.include_router(scheduler_router)
+app.include_router(publishing_router)
+app.include_router(approval_router)
+app.include_router(media_router)
+app.include_router(dashboard_router)
+app.include_router(facebook_router)
+app.include_router(notifications_router)
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "environment": settings.environment}

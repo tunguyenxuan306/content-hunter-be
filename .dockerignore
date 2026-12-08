@@ -1,0 +1,11 @@
+.env
+.env.*
+.venv/
+__pycache__/
+*.py[cod]
+*.db
+.pytest_cache/
+tests/
+phase2_test_media/
+private_media/
+celerybeat-schedule.*
