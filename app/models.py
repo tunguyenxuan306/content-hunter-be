@@ -106,6 +106,7 @@ class Source(Base):
     collection_frequency_minutes: Mapped[int] = mapped_column(Integer, default=60)
     keywords: Mapped[list] = mapped_column(JSON, default=list)
     last_successful_collection: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    collection_cursor: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
@@ -124,10 +125,20 @@ class SourcePermission(Base):
 
 class Post(Base):
     __tablename__ = "posts"
-    __table_args__ = (UniqueConstraint("source_id", "external_post_id", name="uq_source_post"),)
+    __table_args__ = (
+        UniqueConstraint("source_id", "external_post_id", name="uq_source_post"),
+        Index(
+            "uq_posts_facebook_post_id",
+            "facebook_post_id",
+            unique=True,
+            postgresql_where=text("facebook_post_id IS NOT NULL"),
+            sqlite_where=text("facebook_post_id IS NOT NULL"),
+        ),
+    )
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.id"), index=True)
     external_post_id: Mapped[str] = mapped_column(String(255), index=True)
+    facebook_post_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     original_content: Mapped[str] = mapped_column(Text)
     edited_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_url: Mapped[str] = mapped_column(String(2048))
@@ -136,6 +147,7 @@ class Post(Base):
     status: Mapped[str] = mapped_column(String(32), default="COLLECTED", index=True)
     media_asset_ids: Mapped[list] = mapped_column(JSON, default=list)
     hashtags: Mapped[list] = mapped_column(JSON, default=list)
+    facebook_metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     edit_version: Mapped[int] = mapped_column(Integer, default=0)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

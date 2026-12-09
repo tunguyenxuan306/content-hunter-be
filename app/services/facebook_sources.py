@@ -5,7 +5,12 @@ from sqlalchemy.orm import Session
 
 from ..models import Source, SourcePermission
 
-SOURCE_READ_PERMISSIONS = ("pages_show_list", "pages_read_engagement")
+SOURCE_READ_PERMISSIONS = (
+    "pages_show_list",
+    "pages_read_engagement",
+    "pages_read_user_content",
+)
+READABLE_PAGE_TASKS = {"CREATE_CONTENT", "MANAGE", "MODERATE"}
 
 
 def source_page_id(source: Source) -> str | None:
@@ -33,6 +38,7 @@ def sync_managed_page_sources(
     *,
     candidate_page_ids: set[str],
     returned_page_ids: set[str],
+    readable_page_ids: set[str],
     feed_verified_page_ids: set[str],
     granted_permissions: set[str],
     checked_at: datetime,
@@ -67,9 +73,15 @@ def sync_managed_page_sources(
             source.error_message = "Meta did not return this Page for the connected account."
             continue
 
-        if "pages_read_engagement" not in granted_permissions:
+        missing_permissions = set(SOURCE_READ_PERMISSIONS) - granted_permissions
+        if missing_permissions:
             source.status = "PENDING_AUTHORIZATION"
-            source.error_message = "Meta permission pages_read_engagement is not granted."
+            source.error_message = "Meta permissions not granted: " + ", ".join(sorted(missing_permissions))
+            continue
+
+        if page_id not in readable_page_ids:
+            source.status = "PENDING_AUTHORIZATION"
+            source.error_message = "The connected account does not have a Page task that permits reading Page posts."
             continue
 
         if page_id not in feed_verified_page_ids:

@@ -26,14 +26,14 @@ from ..models import (
 from ..schemas import FacebookPageSelection
 from ..services.notifications import audit, notify_user
 from ..services.frontend_redirect import facebook_settings_redirect_url
-from ..services.facebook_sources import source_page_id, sync_managed_page_sources
+from ..services.facebook_sources import READABLE_PAGE_TASKS, SOURCE_READ_PERMISSIONS, source_page_id, sync_managed_page_sources
 from ..services.scheduling import selected_page
 from ..services.token_vault import TokenVaultError, decrypt_credentials, encrypt_credentials
 
 router = APIRouter(prefix="/api/facebook", tags=["facebook"])
 logger = logging.getLogger(__name__)
 OAUTH_COOKIE = "content_hunter_meta_oauth"
-OAUTH_SCOPES = ("pages_show_list", "pages_read_engagement", "pages_manage_posts")
+OAUTH_SCOPES = ("pages_show_list", "pages_read_engagement", "pages_read_user_content", "pages_manage_posts")
 REQUIRED_PUBLISH_SCOPES = {"pages_show_list", "pages_manage_posts"}
 _SAFE_OAUTH_ERROR_CODE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -186,6 +186,7 @@ async def oauth_callback(
         }, synchronize_session=False)
         page_tokens: dict[str, str] = {}
         saved_page_ids: set[str] = set()
+        readable_page_ids: set[str] = set()
         for item in pages:
             page_id = item.get("id")
             page_name = item.get("name")
@@ -199,6 +200,8 @@ async def oauth_callback(
             picture_url = picture.get("data", {}).get("url") if isinstance(picture, dict) else None
             page_tasks = item.get("tasks", [])
             page_tasks = [task for task in page_tasks if isinstance(task, str)] if isinstance(page_tasks, list) else []
+            if READABLE_PAGE_TASKS.intersection(page_tasks):
+                readable_page_ids.add(page_id)
             if existing is None:
                 existing = Page(external_id=page_id, name=page_name)
                 db.add(existing)
@@ -220,8 +223,11 @@ async def oauth_callback(
         }
         verified_feed_page_ids: set[str] = set()
         feed_errors: dict[str, str] = {}
-        if {"pages_show_list", "pages_read_engagement"}.issubset(granted_permissions):
+        if set(SOURCE_READ_PERMISSIONS).issubset(granted_permissions):
             for page_id in candidate_source_ids.intersection(saved_page_ids):
+                if page_id not in readable_page_ids:
+                    feed_errors[page_id] = "FACEBOOK_PAGE_TASK_MISSING"
+                    continue
                 try:
                     feed = await client.get_page_posts(page_id, page_tokens[page_id], limit=1)
                     if isinstance(feed.get("data"), list):
@@ -259,6 +265,7 @@ async def oauth_callback(
             db,
             candidate_page_ids=prior_page_ids.union(saved_page_ids, candidate_source_ids),
             returned_page_ids=saved_page_ids,
+            readable_page_ids=readable_page_ids,
             feed_verified_page_ids=verified_feed_page_ids,
             granted_permissions=set(granted_permissions),
             checked_at=now,
@@ -378,6 +385,7 @@ async def check_connection(
     prior_selected = db.query(Page.external_id).filter_by(owner_user_id=user.id, is_selected=True).scalar()
     page_tokens: dict[str, str] = {}
     seen: set[str] = set()
+    readable_page_ids: set[str] = set()
     now = datetime.now(timezone.utc)
     for item in pages:
         page_id, name, page_token = item.get("id"), item.get("name"), item.get("access_token")
@@ -396,6 +404,8 @@ async def check_connection(
         page.picture_url = image_url if isinstance(image_url, str) else None
         tasks = item.get("tasks", [])
         page.tasks = [task for task in tasks if isinstance(task, str)] if isinstance(tasks, list) else []
+        if READABLE_PAGE_TASKS.intersection(page.tasks):
+            readable_page_ids.add(page_id)
         page.connection_status = "CONNECTED"
         page.is_connected = True
         page.last_checked_at = now
@@ -425,6 +435,34 @@ async def check_connection(
     for page in db.query(Page).filter_by(owner_user_id=user.id).all():
         page.token_reference = account.id if page.external_id in seen else None
         page.is_selected = page.external_id == prior_selected and page.external_id in seen
+    candidate_source_ids = {
+        page_id
+        for source in db.query(Source).filter(Source.source_type == "facebook_page").all()
+        if source.access_method.lower() == "meta_graph_api"
+        and (page_id := source_page_id(source)) is not None
+    }
+    verified_feed_page_ids: set[str] = set()
+    feed_errors: dict[str, str] = {}
+    if set(SOURCE_READ_PERMISSIONS).issubset(permissions):
+        for page_id in candidate_source_ids.intersection(seen, readable_page_ids):
+            try:
+                feed = await client.get_page_posts(page_id, page_tokens[page_id], limit=1)
+                if isinstance(feed.get("data"), list):
+                    verified_feed_page_ids.add(page_id)
+                else:
+                    feed_errors[page_id] = "META_INVALID_PAGE_FEED"
+            except MetaAPIError as exc:
+                feed_errors[page_id] = exc.code if _SAFE_OAUTH_ERROR_CODE.fullmatch(exc.code) else "META_PAGE_ACCESS_DENIED"
+    sync_managed_page_sources(
+        db,
+        candidate_page_ids=candidate_source_ids,
+        returned_page_ids=seen,
+        readable_page_ids=readable_page_ids,
+        feed_verified_page_ids=verified_feed_page_ids,
+        granted_permissions=set(permissions),
+        checked_at=now,
+        feed_errors=feed_errors,
+    )
     audit(db, user.id, "meta_connection_checked", "connected_account", account.id, {
         "permissions": permissions,
         "page_count": len(seen),

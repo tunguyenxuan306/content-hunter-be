@@ -1,4 +1,6 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from collections import Counter
+import re
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, update
@@ -10,6 +12,14 @@ from ..schemas import ApprovalDecision, BulkPostAction, PostCreate, PostEdit
 
 router = APIRouter(prefix="/api/posts", tags=["content"])
 approval_router = APIRouter(prefix="/api/approvals", tags=["approvals"])
+
+_WORD = re.compile(r"[\wÀ-ỹ]+", re.UNICODE)
+_HASHTAG = re.compile(r"(?<!\w)#([\wÀ-ỹ]+)", re.UNICODE)
+_STOP_WORDS = {
+    "và", "là", "của", "cho", "các", "những", "một", "này", "đó", "với", "trong", "được",
+    "khi", "từ", "đến", "đang", "có", "không", "the", "and", "for", "with", "this", "that",
+    "from", "your", "you", "our", "are", "was", "have", "has", "but", "not", "get", "new",
+}
 
 
 def serialize_post(post: Post, source_name: str, db: Session) -> dict:
@@ -30,6 +40,7 @@ def serialize_post(post: Post, source_name: str, db: Session) -> dict:
         "status": post.status,
         "media_asset_ids": [str(item) for item in (post.media_asset_ids or [])],
         "hashtags": post.hashtags or [],
+        "facebook_metrics": post.facebook_metrics,
         "edit_version": post.edit_version,
         "media": [{
             "id": str(asset.id),
@@ -95,6 +106,76 @@ def list_posts(
         "page": page,
         "page_size": page_size,
         "pages": (total + page_size - 1) // page_size,
+    }
+
+
+@router.get("/analytics")
+def post_analytics(
+    days: int = Query(default=30, ge=7, le=365),
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    """Summarize posts collected from Meta Graph API; imported/manual records are excluded."""
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
+    rows = db.query(Post, Source.name).join(Source, Source.id == Post.source_id).filter(
+        Source.access_method == "meta_graph_api",
+        Source.source_type.in_(["facebook_page", "external"]),
+        Post.deleted_at.is_(None),
+        Post.original_publication_date >= since,
+    ).all()
+    daily: Counter[str] = Counter()
+    source_counts: Counter[tuple[str, str]] = Counter()
+    words: Counter[str] = Counter()
+    hashtags: Counter[str] = Counter()
+    topics: Counter[str] = Counter()
+    metric_rows: list[dict] = []
+
+    for post, source_name in rows:
+        published_at = post.original_publication_date
+        if published_at.tzinfo is None:
+            published_at = published_at.replace(tzinfo=timezone.utc)
+        day = published_at.date().isoformat()
+        daily[day] += 1
+        source_counts[(str(post.source_id), source_name)] += 1
+        content = post.original_content or ""
+        tokens = [token.casefold() for token in _WORD.findall(content) if len(token) > 2 and token.casefold() not in _STOP_WORDS]
+        words.update(tokens)
+        hashtags.update(tag.casefold() for tag in _HASHTAG.findall(content))
+        topics.update(f"{left} {right}" for left, right in zip(tokens, tokens[1:]) if left != right)
+        if isinstance(post.facebook_metrics, dict):
+            metric_rows.append(post.facebook_metrics)
+
+    def top(counter: Counter[str], limit: int = 10) -> list[dict]:
+        return [{"term": term, "count": count} for term, count in counter.most_common(limit)]
+
+    metric_keys = ("shares", "comments", "reactions")
+    totals = {key: sum(row.get(key, 0) for row in metric_rows if isinstance(row.get(key), int)) for key in metric_keys}
+    averages = {
+        key: round(totals[key] / len(metric_rows), 2) if metric_rows else None
+        for key in metric_keys
+    }
+    return {
+        "period_days": days,
+        "source": "meta_graph_api",
+        "posts": len(rows),
+        "daily_frequency": [
+            {"date": (since.date() + timedelta(days=offset)).isoformat(), "count": daily.get((since.date() + timedelta(days=offset)).isoformat(), 0)}
+            for offset in range(days)
+        ],
+        "sources": [
+            {"source_id": source_id, "source_name": source_name, "posts": count, "posts_per_day": round(count / days, 2)}
+            for (source_id, source_name), count in source_counts.most_common()
+        ],
+        "keywords": top(words),
+        "hashtags": top(hashtags),
+        "topics": top(topics),
+        "engagement": {
+            "posts_with_metrics": len(metric_rows),
+            "totals": totals if metric_rows else None,
+            "averages_per_measured_post": averages,
+            "basis": "Meta Graph API engagement fields only; no reach or impression estimate.",
+        },
     }
 
 

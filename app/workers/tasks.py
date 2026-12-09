@@ -25,7 +25,7 @@ from ..services.notifications import audit, notify_user
 from ..services.scheduling import as_aware_utc, auto_schedule_approved, publication_snapshot
 from ..services.storage import read_media
 from ..services.token_vault import TokenVaultError, decrypt_credentials
-from ..services.source_adapters import collect_meta_page
+from ..services.source_adapters import collect_meta_page, page_id_for_source
 from .celery_app import celery_app
 
 
@@ -483,38 +483,73 @@ def scan_source_job(job_id: str):
         try:
             if source.source_type == "facebook_group":
                 raise RuntimeError("Không hỗ trợ quét Facebook Group.")
-            collected = asyncio.run(collect_meta_page(source, db))
+            collection = asyncio.run(collect_meta_page(source, db))
             inserted = 0
-            for item in collected:
-                exists = db.query(Post.id).filter_by(
-                    source_id=source.id, external_post_id=item["external_post_id"]
-                ).first()
+            for item in collection.posts:
+                # Graph post IDs identify a Facebook post globally, including
+                # when a source was recreated or represented by another alias.
+                exists = db.query(Post.id).join(Source, Source.id == Post.source_id).filter(
+                    Post.external_post_id == item["external_post_id"],
+                    Source.access_method == "meta_graph_api",
+                    Source.source_type.in_(["facebook_page", "external"]),
+                ).first() or db.query(Post.id).filter_by(facebook_post_id=item["external_post_id"]).first()
                 if exists:
                     continue
                 db.add(Post(
                     source_id=source.id,
                     external_post_id=item["external_post_id"],
+                    facebook_post_id=item["external_post_id"],
                     original_content=item["original_content"],
                     source_url=item["source_url"],
                     original_publication_date=item["original_publication_date"],
                     status="COLLECTED",
                     media_asset_ids=[],
                     hashtags=[],
+                    facebook_metrics=item.get("facebook_metrics"),
                 ))
                 inserted += 1
             source.last_successful_collection = datetime.now(timezone.utc)
+            source.collection_cursor = collection.next_cursor
             source.error_message = None
             source.status = "CONNECTED"
-            job.status = "COMPLETED"
+            job.status = "PARTIAL" if collection.truncated else "COMPLETED"
             job.items_found = inserted
-        except Exception as exc:
-            source.error_message = str(exc)[:2000]
-            # PPCA and permission errors are visible without marking the source healthy.
-            job.status = "BLOCKED" if "PPCA" in str(exc) or "quyền" in str(exc).lower() else "FAILED"
-            job.error_message = str(exc)[:2000]
-            if job.status == "FAILED":
+            if collection.truncated:
+                job.error_message = "Quét bị giới hạn ở 1.000 bài cho mỗi lần chạy; lần quét tiếp theo sẽ tiếp tục theo lịch."
+        except MetaAPIError as exc:
+            message = str(exc)[:2000]
+            error_code = exc.code
+            if exc.code == "190":
+                page_id = page_id_for_source(source)
+                page = db.query(Page).filter_by(external_id=page_id).first() if page_id else None
+                if page:
+                    page.connection_status = "EXPIRED"
+                    page.is_connected = False
+                    page.is_selected = False
+                source.status = "PENDING_AUTHORIZATION"
+                message = "Meta token đã hết hạn hoặc bị thu hồi. Hãy kết nối lại tài khoản quản lý Page."
+                job.status = "BLOCKED"
+            elif error_code in {"10", "200", "283", "FACEBOOK_PERMISSION_MISSING", "FACEBOOK_PAGE_TASK_MISSING"}:
+                source.status = "PENDING_AUTHORIZATION"
+                job.status = "BLOCKED"
+            elif exc.rate_limited:
+                job.status = "RATE_LIMITED"
+                message = "Meta API đang giới hạn tốc độ. Hãy đợi chu kỳ quét tiếp theo trước khi thử lại."
+            else:
+                job.status = "FAILED"
                 source.status = "ERROR"
-        job.completed_at = datetime.now(timezone.utc)
+            source.error_message = message
+            job.error_message = message
+        except Exception as exc:
+            message = str(exc)[:2000]
+            pending_ppca = source.source_type == "external" and ("PPCA" in message or "System User token" in message)
+            source.status = "PENDING_PPCA" if pending_ppca else "ERROR"
+            job.status = "BLOCKED" if pending_ppca or "quyền" in message.lower() else "FAILED"
+            source.error_message = message
+            job.error_message = message
+        finally:
+            if job.status not in {"QUEUED", "RUNNING"}:
+                job.completed_at = datetime.now(timezone.utc)
         db.commit()
         return {"status": job.status, "items_found": job.items_found, "error": job.error_message}
     finally:
@@ -537,10 +572,18 @@ def scan_authorized_sources():
         for source in sources:
             # An external Page must not be polled until PPCA is approved. Managed
             # Pages are still eligible because their Page tokens are separately checked.
-            if source.source_type == "external" and not settings.meta_public_page_access_enabled:
-                page_id = (source.external_id or "").strip()
-                managed = db.query(Page.id).filter(Page.external_id == page_id, Page.is_connected.is_(True)).first() if page_id else None
-                if not managed:
+            if source.source_type == "external" and not (
+                settings.meta_public_page_access_enabled and settings.meta_public_content_system_user_token
+            ):
+                continue
+            if source.source_type == "facebook_page":
+                page_id = page_id_for_source(source)
+                linked = db.query(Page.id).filter(
+                    Page.external_id == page_id,
+                    Page.is_connected.is_(True),
+                    Page.connection_status == "CONNECTED",
+                ).first() if page_id else None
+                if not linked:
                     continue
             last = source.last_successful_collection
             if last and (now - as_aware_utc(last)).total_seconds() < source.collection_frequency_minutes * 60:

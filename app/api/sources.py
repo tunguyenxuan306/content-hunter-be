@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from ..db import get_db
 from ..core.auth import get_current_user, require_roles
+from ..core.config import settings
 from ..models import ScanJob, Source, SourcePermission
 from ..schemas import SourceCreate, SourceResponse, SourceUpdate
 from ..workers.tasks import scan_source_job
@@ -11,7 +12,7 @@ from ..workers.tasks import scan_source_job
 router = APIRouter(prefix="/api/sources", tags=["sources"])
 
 
-@router.get("")
+@router.get("", response_model=list[SourceResponse])
 def list_sources(
     status_filter: str | None = Query(default=None, alias="status"),
     enabled: bool | None = None,
@@ -34,6 +35,8 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db), user=Dep
         status_value = "UNSUPPORTED"
     elif source_type == "facebook_page":
         status_value = "PENDING_AUTHORIZATION"
+    elif source_type == "external" and access_method == "meta_graph_api":
+        status_value = "PENDING_PPCA"
     else:
         status_value = "CONNECTED"
     source = Source(**payload.model_dump(exclude={"source_url"}), source_url=str(payload.source_url), status=status_value)
@@ -43,6 +46,7 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db), user=Dep
         db.add_all([
             SourcePermission(source_id=source.id, permission="pages_show_list", granted=False),
             SourcePermission(source_id=source.id, permission="pages_read_engagement", granted=False),
+            SourcePermission(source_id=source.id, permission="pages_read_user_content", granted=False),
         ])
     db.commit()
     db.refresh(source)
@@ -55,7 +59,7 @@ def source_detail(source_id: UUID, db: Session = Depends(get_db), user=Depends(g
     if not source:
         raise HTTPException(404, "Source not found")
     return {
-        "source": source,
+        "source": SourceResponse.model_validate(source),
         "permissions": db.query(SourcePermission).filter_by(source_id=source.id).all(),
         "scan_jobs": db.query(ScanJob).filter_by(source_id=source.id).order_by(ScanJob.started_at.desc()).limit(20).all(),
     }
@@ -72,13 +76,16 @@ def update_source(source_id: UUID, payload: SourceUpdate, db: Session = Depends(
     for key, value in values.items():
         setattr(source, key, value)
     if source.source_type == "facebook_page":
-        for permission in ("pages_show_list", "pages_read_engagement"):
+        for permission in ("pages_show_list", "pages_read_engagement", "pages_read_user_content"):
             if not db.query(SourcePermission).filter_by(source_id=source.id, permission=permission).first():
                 db.add(SourcePermission(source_id=source.id, permission=permission, granted=False))
     if source.source_type == "facebook_group" and source.access_method.lower() != "manual_import":
         source.status = "UNSUPPORTED"
     elif source.source_type == "facebook_page":
         source.status = "PENDING_AUTHORIZATION"
+    elif source.source_type == "external" and source.access_method.lower() == "meta_graph_api":
+        source.status = "PENDING_PPCA"
+        source.error_message = "Nguồn Page công khai cần Meta phê duyệt PPCA và System User token trước khi quét."
     elif source.status != "ERROR":
         source.status = "CONNECTED" if source.access_method.lower() == "manual_import" else "PENDING_AUTHORIZATION"
     db.commit()
@@ -112,6 +119,22 @@ def request_scan(source_id: UUID, db: Session = Depends(get_db), user=Depends(re
         job = ScanJob(
             source_id=source.id, status="BLOCKED", items_found=0,
             error_message=reason,
+            completed_at=datetime.now(timezone.utc),
+        )
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+        return job
+    if source.source_type == "external" and (
+        not settings.meta_public_page_access_enabled or not settings.meta_public_content_system_user_token
+    ):
+        source.status = "PENDING_PPCA"
+        source.error_message = "Page công khai đang chờ PPCA và System User token được cấu hình an toàn trên backend."
+        job = ScanJob(
+            source_id=source.id,
+            status="BLOCKED",
+            items_found=0,
+            error_message=source.error_message,
             completed_at=datetime.now(timezone.utc),
         )
         db.add(job)

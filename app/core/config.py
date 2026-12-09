@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     meta_publishing_enabled: bool = False
     # Enable only after Meta approves Page Public Content Access for this app.
     meta_public_page_access_enabled: bool = False
+    # App-wide System User token for approved Page Public Content Access only.
+    # Keep in the deployment secret store; never persist it in PostgreSQL.
+    meta_public_content_system_user_token: str = ""
     frontend_base_url: str = "http://localhost:3000"
     timezone: str = "Asia/Ho_Chi_Minh"
     media_storage_path: str = "./private_media"

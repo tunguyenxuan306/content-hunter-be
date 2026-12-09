@@ -1,5 +1,8 @@
 from abc import ABC, abstractmethod
+import asyncio
 from dataclasses import dataclass
+import hashlib
+import hmac
 from typing import Any
 import json
 import logging
@@ -40,11 +43,24 @@ if not any(isinstance(item, _MetaURLLogFilter) for item in _httpx_logger.filters
 
 
 class MetaAPIError(RuntimeError):
-    def __init__(self, message: str, *, code: str, ambiguous: bool = False, payload: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        subcode: str | None = None,
+        ambiguous: bool = False,
+        payload: dict[str, Any] | None = None,
+    ):
         super().__init__(message)
         self.code = code
+        self.subcode = subcode
         self.ambiguous = ambiguous
         self.payload = payload or {}
+
+    @property
+    def rate_limited(self) -> bool:
+        return self.code in {"4", "17", "32", "341", "613", "80001"} or self.subcode == "80001"
 
 
 class PublishingDisabled(RuntimeError):
@@ -95,24 +111,52 @@ class MetaGraphClient:
     ) -> dict[str, Any]:
         request_params = dict(params or {})
         request_data = dict(data or {})
+        # Keep compatibility with callers that pass a token in params/data,
+        # but move it to the Authorization header before constructing a URL.
+        access_token = access_token or request_params.pop("access_token", None) or request_data.pop("access_token", None)
+        request_params.pop("access_token", None)
+        request_data.pop("access_token", None)
+        headers: dict[str, str] = {}
         if access_token:
-            if method.upper() == "GET":
-                request_params["access_token"] = access_token
-            else:
-                request_data["access_token"] = access_token
-        try:
-            async with httpx.AsyncClient(timeout=30, transport=self.transport) as client:
-                response = await client.request(
-                    method,
-                    f"{self.base_url}/{path.lstrip('/')}",
-                    params=request_params,
-                    data=request_data,
-                    files=files,
-                )
-        except httpx.TimeoutException:
-            raise MetaAPIError("Meta request timed out; its outcome may be unknown.", code="META_TIMEOUT", ambiguous=True) from None
-        except httpx.NetworkError:
-            raise MetaAPIError("Meta could not be reached; its outcome may be unknown.", code="META_NETWORK_ERROR", ambiguous=True) from None
+            headers["Authorization"] = f"Bearer {access_token}"
+            app_secret = settings.meta_app_secret
+            if app_secret:
+                proof = hmac.new(app_secret.encode("utf-8"), access_token.encode("utf-8"), hashlib.sha256).hexdigest()
+                if method.upper() == "GET":
+                    request_params["appsecret_proof"] = proof
+                else:
+                    request_data["appsecret_proof"] = proof
+
+        response = None
+        get_request = method.upper() == "GET"
+        for attempt in range(3 if get_request else 1):
+            try:
+                async with httpx.AsyncClient(timeout=30, transport=self.transport) as client:
+                    response = await client.request(
+                        method,
+                        f"{self.base_url}/{path.lstrip('/')}",
+                        params=request_params,
+                        data=request_data,
+                        files=files,
+                        headers=headers,
+                    )
+            except httpx.TimeoutException:
+                if get_request and attempt < 2:
+                    await asyncio.sleep(0.2 * (2 ** attempt))
+                    continue
+                raise MetaAPIError("Meta request timed out; its outcome may be unknown.", code="META_TIMEOUT", ambiguous=not get_request) from None
+            except httpx.NetworkError:
+                if get_request and attempt < 2:
+                    await asyncio.sleep(0.2 * (2 ** attempt))
+                    continue
+                raise MetaAPIError("Meta could not be reached; its outcome may be unknown.", code="META_NETWORK_ERROR", ambiguous=not get_request) from None
+            if response.status_code >= 500 and get_request and attempt < 2:
+                await asyncio.sleep(0.2 * (2 ** attempt))
+                continue
+            break
+
+        if response is None:
+            raise MetaAPIError("Meta could not be reached.", code="META_NETWORK_ERROR")
 
         try:
             payload = response.json()
@@ -140,6 +184,7 @@ class MetaGraphClient:
             raise MetaAPIError(
                 message[:2000],
                 code=code,
+                subcode=str(error.get("error_subcode")) if error.get("error_subcode") is not None else None,
                 ambiguous=response.status_code >= 500,
                 payload=safe_payload,
             )
@@ -185,11 +230,20 @@ class MetaGraphClient:
         return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
     async def get_page_posts(
-        self, page_id: str, access_token: str, *, limit: int = 100, after: str | None = None
+        self,
+        page_id: str,
+        access_token: str,
+        *,
+        limit: int = 100,
+        after: str | None = None,
+        include_metrics: bool = False,
     ) -> dict[str, Any]:
-        """Read a bounded Page feed after the caller verifies Meta authorization."""
+        """Read one Page posts page. Callers follow cursors, never Meta's token-bearing next URL."""
+        fields = "id,message,created_time,permalink_url"
+        if include_metrics:
+            fields += ",shares,comments.limit(0).summary(true),reactions.limit(0).summary(true)"
         params: dict[str, Any] = {
-            "fields": "id,message,created_time,permalink_url,attachments{media,type,url}",
+            "fields": fields,
             "limit": min(max(limit, 1), 100),
         }
         if after:
@@ -197,14 +251,33 @@ class MetaGraphClient:
         return await self.request_json("GET", f"/{page_id}/posts", params=params, access_token=access_token)
 
     async def get_pages(self, access_token: str) -> list[dict[str, Any]]:
-        payload = await self.request_json(
-            "GET",
-            "/me/accounts",
-            params={"fields": "id,name,picture,access_token,tasks", "limit": 100},
-            access_token=access_token,
-        )
-        data = payload.get("data", [])
-        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+        """Discover every manageable Page by cursor without retaining paging.next URLs."""
+        pages: list[dict[str, Any]] = []
+        after: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(100):
+            params: dict[str, Any] = {
+                "fields": "id,name,picture,access_token,tasks",
+                "limit": 100,
+            }
+            if after:
+                params["after"] = after
+            payload = await self.request_json("GET", "/me/accounts", params=params, access_token=access_token)
+            data = payload.get("data")
+            if not isinstance(data, list):
+                raise MetaAPIError("Meta returned an invalid Page list.", code="META_INVALID_PAGE_LIST")
+            pages.extend(item for item in data if isinstance(item, dict))
+            paging = payload.get("paging")
+            has_next = isinstance(paging, dict) and bool(paging.get("next"))
+            if not has_next:
+                return pages
+            cursors = paging.get("cursors") if isinstance(paging, dict) else None
+            next_after = cursors.get("after") if isinstance(cursors, dict) else None
+            if not isinstance(next_after, str) or not next_after or next_after in seen_cursors:
+                raise MetaAPIError("Meta Page pagination did not provide a usable cursor.", code="META_PAGINATION_CURSOR_INVALID")
+            seen_cursors.add(next_after)
+            after = next_after
+        raise MetaAPIError("Meta Page discovery exceeded its safe pagination bound.", code="META_PAGINATION_LIMIT")
 
 
 class MetaPublisher(ABC):

@@ -91,6 +91,7 @@ class PostResponse(BaseModel):
     status: str
     media_asset_ids: list[str]
     hashtags: list[str]
+    facebook_metrics: dict | None = None
     edit_version: int
 
 
