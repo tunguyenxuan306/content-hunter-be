@@ -1,5 +1,6 @@
 .env
 .env.*
+.git/
 .venv/
 __pycache__/
 *.py[cod]
@@ -8,4 +9,5 @@ __pycache__/
 tests/
 phase2_test_media/
 private_media/
+backups/
 celerybeat-schedule.*

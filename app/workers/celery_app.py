@@ -1,6 +1,8 @@
 from celery import Celery
+from celery.signals import worker_process_init
 from celery.schedules import crontab
 from ..core.config import settings
+from ..db import engine
 
 celery_app = Celery(
     "content_hunter",
@@ -31,3 +33,9 @@ celery_app.conf.beat_schedule = {
         "schedule": crontab(minute="*/30"),
     },
 }
+
+
+@worker_process_init.connect
+def dispose_inherited_database_pool(**_kwargs):
+    """Ensure forked Celery workers open their own PostgreSQL connections."""
+    engine.dispose(close=False)

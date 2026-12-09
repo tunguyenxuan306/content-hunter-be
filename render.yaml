@@ -51,7 +51,7 @@ services:
     plan: 0.5c-512mb
     dockerContext: .
     dockerfilePath: ./Dockerfile
-    dockerCommand: celery -A app.workers.celery_app.celery_app worker -l INFO --concurrency=2
+    dockerCommand: python -m scripts.run_worker worker
     envVars:
       - key: ENVIRONMENT
         value: production
@@ -115,7 +115,7 @@ services:
     plan: 0.5c-512mb
     dockerContext: .
     dockerfilePath: ./Dockerfile
-    dockerCommand: celery -A app.workers.celery_app.celery_app beat -l INFO
+    dockerCommand: python -m scripts.run_worker beat
     envVars:
       - key: ENVIRONMENT
         value: production

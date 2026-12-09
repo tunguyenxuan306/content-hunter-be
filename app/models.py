@@ -15,7 +15,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     full_name: Mapped[str] = mapped_column(String(255))
-    role: Mapped[str] = mapped_column(String(32), default="admin")
+    role: Mapped[str] = mapped_column(String(32), default="editor")
     language: Mapped[str] = mapped_column(String(2), default="vi")
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Ho_Chi_Minh")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -29,7 +29,6 @@ class Page(Base):
             "uq_pages_single_selected",
             "is_selected",
             unique=True,
-            sqlite_where=text("is_selected = 1"),
             postgresql_where=text("is_selected = true"),
         ),
     )
@@ -145,7 +144,7 @@ class Post(Base):
 class MediaAsset(Base):
     __tablename__ = "media_assets"
     __table_args__ = (
-        Index("uq_media_assets_sha256", "sha256", unique=True, sqlite_where=text("sha256 != ''"), postgresql_where=text("sha256 != ''")),
+        Index("uq_media_assets_sha256", "sha256", unique=True, postgresql_where=text("sha256 != ''")),
     )
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     post_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("posts.id"), nullable=True, index=True)
@@ -194,7 +193,6 @@ class ScheduledPost(Base):
             "page_id",
             "scheduled_at",
             unique=True,
-            sqlite_where=text("status IN ('QUEUED', 'PUBLISHING', 'PUBLISHED')"),
             postgresql_where=text("status IN ('QUEUED', 'PUBLISHING', 'PUBLISHED')"),
         ),
     )

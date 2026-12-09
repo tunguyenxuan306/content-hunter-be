@@ -86,7 +86,7 @@ def publication_snapshot(db: Session, post: Post) -> tuple[str, list[dict]]:
 
 
 def _lock_daily_settings(db: Session, row: SchedulingSettings) -> None:
-    # This write serializes slot-capacity allocation on SQLite as well as row-locking on PostgreSQL.
+    # PostgreSQL's UPDATE acquires a row lock until the surrounding transaction commits.
     db.execute(
         update(SchedulingSettings)
         .where(SchedulingSettings.id == row.id)

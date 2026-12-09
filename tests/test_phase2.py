@@ -10,7 +10,7 @@ from app.db import SessionLocal
 from app.models import Page, User
 from app.services.storage import PersistentStorageUnavailable, _client
 
-client = TestClient(app)
+client = TestClient(app, base_url="https://testserver")
 
 
 def account():

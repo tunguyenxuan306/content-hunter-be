@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
+from ..core.bootstrap import lock_signup_role_assignment
 from ..db import get_db
 from ..models import User
 from ..schemas import LoginRequest, TokenResponse, UserCreate
@@ -11,19 +12,28 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
 def register(payload: UserCreate, db: Session = Depends(get_db)):
+    # The advisory transaction lock makes the first-user admin decision safe
+    # when Render runs multiple API workers or two signups arrive together.
+    lock_signup_role_assignment(db)
     if db.query(User).filter(User.email == payload.email).first():
+        db.rollback()
         raise HTTPException(400, "Email already registered")
+    role = "admin" if db.query(User.id).limit(1).first() is None else "editor"
     user = User(
         email=str(payload.email),
         password_hash=hash_password(payload.password),
         full_name=payload.full_name,
         language=payload.language,
         timezone=payload.timezone,
-        role="admin" if db.query(User).count() == 0 else "editor",
+        role=role,
     )
     db.add(user)
-    db.commit()
-    db.refresh(user)
+    try:
+        db.commit()
+        db.refresh(user)
+    except Exception:
+        db.rollback()
+        raise
     return {"id": str(user.id), "email": user.email}
 
 

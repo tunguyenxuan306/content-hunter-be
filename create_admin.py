@@ -1,13 +1,13 @@
 from getpass import getpass
 import os
 import sys
-from pathlib import Path
 from collections.abc import Callable
 
 from pydantic import ValidationError
 from sqlalchemy import func
 
 from app.core.security import hash_password
+from app.core.bootstrap import lock_signup_role_assignment
 from app.db import SessionLocal, engine
 from app.models import User
 from app.schemas import UserCreate
@@ -118,17 +118,8 @@ def read_password(prompt: str) -> str:
 
 
 def main() -> None:
-    expected_database = Path(__file__).resolve().with_name("content_hunter.db")
-    configured_database = engine.url.database
-
-    if engine.url.get_backend_name() != "sqlite" or configured_database is None:
-        raise SystemExit("Configured database must be the local SQLite database.")
-
-    configured_path = Path(configured_database)
-    if not configured_path.is_absolute():
-        configured_path = Path.cwd() / configured_path
-    if configured_path.resolve() != expected_database or not expected_database.is_file():
-        raise SystemExit("Run from the backend folder with content_hunter.db configured.")
+    if engine.dialect.name != "postgresql":
+        raise SystemExit("DATABASE_URL must point to PostgreSQL; no administrator was created.")
 
     email = input("Admin email: ").strip()
     full_name = input("Full name: ").strip()
@@ -148,6 +139,7 @@ def main() -> None:
         raise SystemExit("Invalid email, full name, or password (minimum 8 characters).") from None
 
     with SessionLocal.begin() as db:
+        lock_signup_role_assignment(db)
         existing_user = (
             db.query(User.id)
             .filter(func.lower(User.email) == str(user_data.email).lower())

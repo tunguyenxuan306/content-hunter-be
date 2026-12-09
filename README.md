@@ -10,7 +10,7 @@ The API container applies Alembic migrations before starting. Verify `/api/healt
 
 ## Run locally
 
-Use Python 3.12+, create a virtual environment, install `requirements.txt`, then run migrations and start Uvicorn:
+Use Python 3.12+, create a virtual environment, install `requirements.txt`, create `backend/.env` from `.env.example` with a local PostgreSQL `DATABASE_URL`, then run migrations and start Uvicorn:
 
 ```powershell
 python -m venv .venv
@@ -19,4 +19,14 @@ python -m venv .venv
 .venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-SQLite is suitable for local use. PostgreSQL and Redis are used for online background processing.
+PostgreSQL is required for local use, migrations, tests, API processes, Celery workers, and Beat. Set `DATABASE_URL` in `backend/.env` to a PostgreSQL URL before starting any Python command. Redis is required for background jobs. The historical `content_hunter.db` file is retained as an archive and is not read by the application.
+
+Run tests only with a separate test database:
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql+psycopg://content_hunter_test:replace-me@localhost:5432/content_hunter_test"
+$env:CONTENT_HUNTER_ALLOW_TEST_DB_RESET = "1"
+.venv\Scripts\python.exe -m pytest -q
+```
+
+The test suite validates the database name and explicit reset confirmation, then clears only that PostgreSQL test database and applies Alembic migrations. Never set these variables to a production URL.

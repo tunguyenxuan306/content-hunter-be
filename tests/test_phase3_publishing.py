@@ -1,6 +1,8 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta, timezone
 import logging
+from threading import Barrier
 from urllib.parse import parse_qs, urlparse
 import uuid
 import httpx
@@ -34,7 +36,7 @@ from app.services.scheduling import create_manual_schedule
 from app.services.token_vault import TokenVaultError, decrypt_credentials, encrypt_credentials
 from app.workers import tasks
 
-client = TestClient(app)
+client = TestClient(app, base_url="https://testserver")
 
 
 def register_admin():
@@ -325,11 +327,19 @@ def test_token_vault_encrypts_and_rejects_bad_ciphertext(monkeypatch):
 
 def test_production_configuration_rejects_placeholder_signing_secret_and_bad_meta_key():
     with pytest.raises(ValueError, match="JWT_SECRET"):
-        AppSettings(environment="production", jwt_secret="change-this-in-production")
+        AppSettings(
+            environment="production",
+            database_url="postgresql://db.example.com/content_hunter",
+            jwt_secret="change-this-in-production",
+            redis_url="redis://redis.example.com:6379/0",
+            _env_file=None,
+        )
     with pytest.raises(ValueError, match="DATABASE_URL"):
         AppSettings(
             environment="production",
             jwt_secret="unique-production-signing-secret-that-is-long-enough",
+            database_url="sqlite:///./content_hunter.db",
+            redis_url="redis://redis.example.com:6379/0",
             _env_file=None,
         )
     with pytest.raises(ValueError, match="Fernet"):
@@ -418,6 +428,68 @@ def test_manual_scheduler_enforces_approval_timezone_slot_and_daily_limit():
         db.close()
 
 
+def test_scheduler_row_lock_prevents_two_posts_from_booking_the_same_slot():
+    ids = seed_page_post()
+    db = SessionLocal()
+    try:
+        original = db.get(Post, ids["post_id"])
+        second = Post(
+            source_id=original.source_id,
+            external_post_id=uuid.uuid4().hex,
+            original_content="Second approved caption",
+            source_url="https://example.com/second-concurrent",
+            original_publication_date=datetime.now(timezone.utc),
+            status="APPROVED",
+        )
+        db.add(second)
+        db.commit()
+        second_id = second.id
+    finally:
+        db.close()
+
+    zone = timezone(timedelta(hours=7))
+    target = datetime.combine((datetime.now(zone) + timedelta(days=1)).date(), time(8, 0), tzinfo=zone)
+    barrier = Barrier(2)
+
+    def schedule(post_id):
+        db = SessionLocal()
+        try:
+            page = db.get(Page, ids["page_id"])
+            row = db.get(SchedulingSettings, ids["settings_id"])
+            post = db.get(Post, post_id)
+            barrier.wait()
+            try:
+                create_manual_schedule(
+                    db,
+                    post=post,
+                    page=page,
+                    row=row,
+                    scheduled_at=target,
+                    owner_user_id=ids["user_id"],
+                )
+                db.commit()
+                return True
+            except ValueError:
+                db.rollback()
+                return False
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(schedule, [ids["post_id"], second_id]))
+    assert outcomes.count(True) == 1
+    assert outcomes.count(False) == 1
+    db = SessionLocal()
+    try:
+        assert db.query(ScheduledPost).filter_by(
+            page_id=ids["page_id"],
+            scheduled_at=target.astimezone(timezone.utc),
+            status="QUEUED",
+        ).count() == 1
+    finally:
+        db.close()
+
+
 def test_rejected_post_cannot_enter_the_publishing_scheduler():
     ids = seed_page_post(status="REJECTED")
     _, headers = register_admin()
@@ -433,9 +505,21 @@ def test_worker_claim_is_atomic_and_successful_mock_publishes_once(monkeypatch):
     monkeypatch.setattr(settings, "credential_encryption_key", Fernet.generate_key().decode())
     ids = seed_page_post()
     schedule_id = add_due_schedule(ids)
+    barrier = Barrier(2)
+
+    def claim():
+        db = SessionLocal()
+        try:
+            barrier.wait()
+            return tasks._claim_schedule(db, schedule_id) is not None
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        claim_results = list(executor.map(lambda _: claim(), range(2)))
+    assert claim_results.count(True) == 1
     db = SessionLocal()
     try:
-        assert tasks._claim_schedule(db, schedule_id) is not None
         assert tasks._claim_schedule(db, schedule_id) is None
         assert db.query(PublishLog).filter_by(scheduled_post_id=schedule_id).count() == 1
     finally:

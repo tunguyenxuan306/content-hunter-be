@@ -32,6 +32,6 @@ Do not set the flag before approval. OAuth scopes alone do not mean PPCA is appr
 
 A scan request returns `QUEUED`; the worker changes it to `RUNNING`, then `COMPLETED`, `BLOCKED`, or `FAILED`. If the queue is unavailable, the API returns 503 and records a failed job.
 
-## SQLite safety
+## PostgreSQL schema
 
-This implementation adds no database columns or tables. Existing SQLite databases and stored posts are preserved. New collected posts use the existing `posts` and `scan_jobs` tables.
+This implementation adds no database columns or tables. New collected posts use the existing PostgreSQL `posts` and `scan_jobs` tables. The retained historical SQLite file is not opened or changed by this feature.

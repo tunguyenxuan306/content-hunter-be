@@ -4,6 +4,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi import HTTPException
+from redis import Redis
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from slowapi import _rate_limit_exceeded_handler
@@ -64,27 +65,54 @@ app.include_router(notifications_router)
 
 @app.get("/api/health")
 def health():
+    database_ready = False
+    redis_ready = False
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
-            if settings.environment.lower() in {"prod", "production"}:
-                if engine.dialect.name != "postgresql":
-                    raise RuntimeError("Production database is not PostgreSQL")
-                inspector = inspect(connection)
-                if not inspector.has_table("alembic_version") or not inspector.has_table("users"):
-                    raise RuntimeError("Database migrations are not initialized")
+            inspector = inspect(connection)
+            if not inspector.has_table("alembic_version") or not inspector.has_table("users"):
+                raise RuntimeError("Database migrations are not initialized")
+            if engine.dialect.name != "postgresql":
+                raise RuntimeError("Database is not PostgreSQL")
+            database_ready = True
     except (SQLAlchemyError, RuntimeError):
+        pass
+    redis_client = None
+    try:
+        redis_client = Redis.from_url(
+            settings.redis_url,
+            socket_connect_timeout=0.75,
+            socket_timeout=0.75,
+        )
+        redis_ready = bool(redis_client.ping())
+    except Exception:
+        redis_ready = False
+    finally:
+        if redis_client is not None:
+            try:
+                redis_client.close()
+            except Exception:
+                pass
+
+    production = settings.environment.lower() in {"prod", "production"}
+    if not database_ready or (production and not redis_ready):
         return JSONResponse(
             status_code=503,
             content={
                 "status": "error",
                 "environment": settings.environment,
-                "database": "unavailable_or_uninitialized",
+                "database": "ready" if database_ready else "unavailable_or_uninitialized",
+                "database_type": "postgresql",
+                "database_connected": database_ready,
+                "redis_connected": redis_ready,
             },
         )
     return {
         "status": "ok",
         "environment": settings.environment,
         "database": "ready",
-        "database_type": engine.dialect.name,
+        "database_type": "postgresql",
+        "database_connected": database_ready,
+        "redis_connected": redis_ready,
     }
