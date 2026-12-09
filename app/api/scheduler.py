@@ -17,6 +17,7 @@ from ..schemas import (
     ScheduleSettingsUpdate,
 )
 from ..services.notifications import audit, notify_user
+from ..services.access import require_owned_record
 from ..services.scheduling import (
     auto_schedule_approved,
     create_manual_schedule,
@@ -25,6 +26,7 @@ from ..services.scheduling import (
     settings_json,
     validate_manual_slot,
 )
+from ..services.automation_control import automation_control
 
 router = APIRouter(prefix="/api/schedule", tags=["scheduler"])
 publishing_router = APIRouter(prefix="/api/publishing", tags=["publishing"])
@@ -61,16 +63,31 @@ def _serialize_schedule(schedule: ScheduledPost, db: Session) -> dict:
     }
 
 
-def _validate_destination(db: Session, page_id: UUID) -> Page:
+def _validate_destination(db: Session, page_id: UUID, user) -> Page:
     page = selected_page(db)
     if not page or page.id != page_id:
         raise HTTPException(409, {"code": "facebook_page_not_selected", "message": "Connect and select the authorized Facebook Page before scheduling."})
+    if user.role != "admin" and page.owner_user_id != user.id:
+        raise HTTPException(404, "Selected destination Page not found")
     return page
 
 
 def _settings_owner(db: Session, user) -> UUID:
+    if user.role != "admin":
+        return user.id
     page = selected_page(db)
     return page.owner_user_id if page and page.owner_user_id else user.id
+
+
+def _require_publishing_resumed(db: Session) -> None:
+    # Hold the singleton lock until the caller commits, serializing new queue
+    # creation against an admin enabling the stop.
+    control = automation_control(db, lock=True)
+    if control is None or control.emergency_stop:
+        raise HTTPException(423, {
+            "code": "publishing_emergency_stopped",
+            "message": "Publishing is paused by the global emergency stop.",
+        })
 
 
 @router.get("")
@@ -130,6 +147,7 @@ def request_auto_schedule(
     db: Session = Depends(get_db),
     user=Depends(require_roles("admin")),
 ):
+    _require_publishing_resumed(db)
     try:
         owner_id = _settings_owner(db, user)
         schedules = auto_schedule_approved(db, owner_id, payload.post_ids or None)
@@ -155,10 +173,9 @@ def schedule_post(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    post = db.get(Post, payload.post_id)
-    if not post or post.deleted_at:
-        raise HTTPException(404, "Post not found")
-    page = _validate_destination(db, payload.page_id)
+    _require_publishing_resumed(db)
+    post = require_owned_record(db, Post, payload.post_id, user)
+    page = _validate_destination(db, payload.page_id, user)
     settings_owner = page.owner_user_id
     if settings_owner is None:
         raise HTTPException(409, "The selected Page has no connected account owner")
@@ -198,14 +215,15 @@ def publish_now(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    post = db.get(Post, payload.post_id)
-    if not post or post.deleted_at:
-        raise HTTPException(404, "Post not found")
+    _require_publishing_resumed(db)
+    post = require_owned_record(db, Post, payload.post_id, user)
     if post.status != "APPROVED":
         raise HTTPException(409, "Only approved posts may be published")
     page = selected_page(db)
     if not page:
         raise HTTPException(409, "Connect and select a Facebook Page before publishing")
+    if user.role != "admin" and page.owner_user_id != user.id:
+        raise HTTPException(404, "Selected destination Page not found")
     row = settings_for(db, page.owner_user_id)
     try:
         scheduled = create_manual_schedule(
@@ -241,7 +259,7 @@ def reschedule_post(
     _schedule_access(scheduled, user)
     if scheduled.status != "QUEUED":
         raise HTTPException(409, "Only queued posts can be rescheduled")
-    page = _validate_destination(db, scheduled.page_id)
+    page = _validate_destination(db, scheduled.page_id, user)
     row = settings_for(db, page.owner_user_id)
     old_status = scheduled.status
     try:
@@ -270,6 +288,7 @@ def publish_scheduled_now(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
+    _require_publishing_resumed(db)
     scheduled = db.get(ScheduledPost, schedule_id)
     if not scheduled:
         raise HTTPException(404, "Scheduled post not found")
@@ -315,6 +334,7 @@ def retry_schedule(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
+    _require_publishing_resumed(db)
     scheduled = db.get(ScheduledPost, schedule_id)
     if not scheduled:
         raise HTTPException(404, "Scheduled post not found")

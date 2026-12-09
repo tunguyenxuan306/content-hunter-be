@@ -21,6 +21,8 @@ from .api.media import router as media_router
 from .api.dashboard import router as dashboard_router
 from .api.facebook import router as facebook_router
 from .api.notifications import router as notifications_router
+from .api.brands import router as brands_router
+from .api.automation import router as automation_router
 
 app = FastAPI(title=settings.app_name, version="0.1.0")
 app.state.limiter = limiter
@@ -61,6 +63,8 @@ app.include_router(media_router)
 app.include_router(dashboard_router)
 app.include_router(facebook_router)
 app.include_router(notifications_router)
+app.include_router(brands_router)
+app.include_router(automation_router)
 
 
 @app.get("/api/health")

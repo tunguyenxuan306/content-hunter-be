@@ -71,10 +71,15 @@ def publication_snapshot(db: Session, post: Post) -> tuple[str, list[dict]]:
             MediaAsset.id.in_(asset_ids),
             MediaAsset.is_deleted.is_(False),
             MediaAsset.permission_status == "PERMITTED",
+            MediaAsset.rights_basis.is_not(None),
+            MediaAsset.rights_confirmed_by_user_id.is_not(None),
+            MediaAsset.rights_confirmed_at.is_not(None),
         ).all()
     } if asset_ids else {}
     if len(assets_by_id) != len(asset_ids):
         raise ValueError("All scheduled images must remain active and permitted")
+    if any(asset.owner_user_id != post.owner_user_id for asset in assets_by_id.values()):
+        raise ValueError("Scheduled images must belong to the same owner as the post")
     snapshot = [{
         "id": identifier,
         "object_key": assets_by_id[identifier].object_key,

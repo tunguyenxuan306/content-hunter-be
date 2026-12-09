@@ -22,6 +22,7 @@ from ..models import (
     SchedulingSettings,
 )
 from ..services.notifications import audit, notify_user
+from ..services.automation_control import automation_control, publishing_is_stopped
 from ..services.scheduling import as_aware_utc, auto_schedule_approved, publication_snapshot
 from ..services.storage import read_media
 from ..services.token_vault import TokenVaultError, decrypt_credentials
@@ -103,6 +104,9 @@ def _finish_failure(
 
 
 def _claim_schedule(db: Session, schedule_id: UUID | None = None) -> tuple[ScheduledPost, Post | None, Page | None, PublishLog] | None:
+    # No row or an enabled stop is a fail-closed condition.
+    if publishing_is_stopped(db):
+        return None
     now = datetime.now(timezone.utc)
     query = db.query(ScheduledPost.id).filter(
         ScheduledPost.status == "QUEUED",
@@ -155,6 +159,16 @@ def _claim_schedule(db: Session, schedule_id: UUID | None = None) -> tuple[Sched
     return schedule, post, page, attempt
 
 
+def _admit_publish_request(db: Session, attempt: PublishLog) -> bool:
+    """Serialize request admission with emergency-stop changes via a row lock."""
+    control = automation_control(db, lock=True)
+    if control is None or control.emergency_stop:
+        return False
+    attempt.request_started_at = datetime.now(timezone.utc)
+    db.commit()
+    return True
+
+
 def _process_schedule(schedule_id: UUID | None = None) -> bool:
     db: Session = SessionLocal()
     try:
@@ -176,6 +190,15 @@ def _process_schedule(schedule_id: UUID | None = None) -> bool:
                 db, schedule, post, page, attempt,
                 code="FACEBOOK_PAGE_NOT_CONNECTED",
                 message="The selected Facebook Page is disconnected or no longer authorized.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        if schedule.owner_user_id is None or page.owner_user_id != schedule.owner_user_id:
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="FACEBOOK_PAGE_OWNER_MISMATCH",
+                message="The publishing request owner does not own the selected Facebook Page connection.",
                 ambiguous=False,
             )
             db.commit()
@@ -281,6 +304,22 @@ def _process_schedule(schedule_id: UUID | None = None) -> bool:
             db.commit()
             return False
         db.commit()
+        # This admission marker is committed while holding the same singleton
+        # row lock used by the emergency-stop endpoint. Tasks admitted before
+        # the stop may already be in flight; they cannot be cancelled safely.
+        if not _admit_publish_request(db, attempt):
+            schedule.status = "QUEUED"
+            schedule.claim_token = None
+            schedule.claimed_at = None
+            post.status = "SCHEDULED"
+            attempt.status = "CANCELLED"
+            attempt.error_code = "GLOBAL_EMERGENCY_STOP_ACTIVE"
+            attempt.error_message = "Publishing was stopped before this request was admitted to Meta."
+            audit(db, schedule.owner_user_id, "publishing_blocked_by_emergency_stop", "publish_attempt", attempt.attempt_id, {
+                "schedule_id": str(schedule.id),
+            })
+            db.commit()
+            return False
         try:
             publisher = create_publisher()
             result = asyncio.run(publisher.publish(page.external_id, page_token, caption, media_items))
@@ -379,7 +418,13 @@ def schedule_approved_posts():
             ).all()
         ]
         created = 0
+        paused = False
         for owner_id in owner_ids:
+            control = automation_control(db, lock=True)
+            if control is None or control.emergency_stop:
+                db.rollback()
+                paused = True
+                break
             items = auto_schedule_approved(db, owner_id)
             for item in items:
                 audit(db, owner_id, "post_auto_scheduled", "scheduled_post", item.id, {
@@ -392,7 +437,7 @@ def schedule_approved_posts():
                 )
             db.commit()
             created += len(items)
-        return {"scheduled": created}
+        return {"scheduled": created, "paused": paused}
     finally:
         db.close()
 
@@ -497,6 +542,7 @@ def scan_source_job(job_id: str):
                     continue
                 db.add(Post(
                     source_id=source.id,
+                    owner_user_id=source.owner_user_id,
                     external_post_id=item["external_post_id"],
                     facebook_post_id=item["external_post_id"],
                     original_content=item["original_content"],
@@ -580,6 +626,7 @@ def scan_authorized_sources():
                 page_id = page_id_for_source(source)
                 linked = db.query(Page.id).filter(
                     Page.external_id == page_id,
+                    Page.owner_user_id == source.owner_user_id if source.owner_user_id else Page.owner_user_id.is_not(None),
                     Page.is_connected.is_(True),
                     Page.connection_status == "CONNECTED",
                 ).first() if page_id else None

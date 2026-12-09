@@ -19,6 +19,17 @@ class User(Base):
     language: Mapped[str] = mapped_column(String(2), default="vi")
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Ho_Chi_Minh")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    session_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_digest: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -72,7 +83,7 @@ class FacebookOAuthState(Base):
 class SchedulingSettings(Base):
     __tablename__ = "scheduling_settings"
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True)
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Ho_Chi_Minh")
     time_slots: Mapped[list] = mapped_column(
         JSON,
@@ -93,9 +104,18 @@ class SchedulingSettings(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
+class AutomationControl(Base):
+    __tablename__ = "automation_control"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    emergency_stop: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    updated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class Source(Base):
     __tablename__ = "sources"
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(255))
     source_url: Mapped[str] = mapped_column(String(2048))
     external_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -136,6 +156,7 @@ class Post(Base):
         ),
     )
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.id"), index=True)
     external_post_id: Mapped[str] = mapped_column(String(255), index=True)
     facebook_post_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -156,9 +177,17 @@ class Post(Base):
 class MediaAsset(Base):
     __tablename__ = "media_assets"
     __table_args__ = (
-        Index("uq_media_assets_sha256", "sha256", unique=True, postgresql_where=text("sha256 != ''")),
+        Index(
+            "uq_media_assets_owner_sha256",
+            "owner_user_id",
+            "sha256",
+            unique=True,
+            postgresql_where=text("sha256 != '' AND owner_user_id IS NOT NULL"),
+            sqlite_where=text("sha256 != '' AND owner_user_id IS NOT NULL"),
+        ),
     )
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     post_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("posts.id"), nullable=True, index=True)
     object_key: Mapped[str] = mapped_column(String(1024))
     file_name: Mapped[str] = mapped_column(String(255))
@@ -171,6 +200,11 @@ class MediaAsset(Base):
     provenance: Mapped[str] = mapped_column(String(32), default="user_upload")
     permission_status: Mapped[str] = mapped_column(String(32), default="PERMITTED")
     usage_permissions: Mapped[str] = mapped_column(Text, default="User confirms they have rights to use this image.")
+    rights_basis: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    rights_holder: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    rights_evidence_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    rights_confirmed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    rights_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     position: Mapped[int] = mapped_column(Integer, default=0)
     is_deleted: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -183,7 +217,32 @@ class Approval(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     decision: Mapped[str] = mapped_column(String(32))
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    media_rights_snapshot: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BrandProfile(Base):
+    __tablename__ = "brand_profiles"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True)
+    brand_name: Mapped[str] = mapped_column(String(255))
+    business_description: Mapped[str] = mapped_column(Text, default="")
+    industry: Mapped[str] = mapped_column(String(255), default="")
+    products_services: Mapped[list] = mapped_column(JSON, default=list)
+    target_audience: Mapped[str] = mapped_column(Text, default="")
+    voice_tone: Mapped[str] = mapped_column(Text, default="")
+    content_style: Mapped[str] = mapped_column(Text, default="")
+    preferred_keywords: Mapped[list] = mapped_column(JSON, default=list)
+    prohibited_keywords: Mapped[list] = mapped_column(JSON, default=list)
+    key_messages: Mapped[list] = mapped_column(JSON, default=list)
+    default_cta: Mapped[str] = mapped_column(Text, default="")
+    contact_info: Mapped[dict] = mapped_column(JSON, default=dict)
+    content_rules: Mapped[str] = mapped_column(Text, default="")
+    verified_facts: Mapped[list] = mapped_column(JSON, default=list)
+    language: Mapped[str] = mapped_column(String(8), default="vi")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class ScanJob(Base):
@@ -235,6 +294,7 @@ class PublishLog(Base):
     attempt_number: Mapped[int] = mapped_column(Integer, default=1)
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     actual_published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    request_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     facebook_post_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     api_response: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(255), nullable=True)

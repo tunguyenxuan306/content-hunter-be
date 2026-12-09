@@ -1,6 +1,7 @@
 from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..models import Source, SourcePermission
@@ -36,6 +37,7 @@ def source_page_id(source: Source) -> str | None:
 def sync_managed_page_sources(
     db: Session,
     *,
+    owner_user_id,
     candidate_page_ids: set[str],
     returned_page_ids: set[str],
     readable_page_ids: set[str],
@@ -45,7 +47,10 @@ def sync_managed_page_sources(
     feed_errors: dict[str, str],
 ) -> None:
     """Link only Graph-discovered managed Pages and persist verified read capability."""
-    for source in db.query(Source).filter(Source.source_type == "facebook_page").all():
+    for source in db.query(Source).filter(
+        Source.source_type == "facebook_page",
+        or_(Source.owner_user_id == owner_user_id, Source.owner_user_id.is_(None)),
+    ).all():
         if source.access_method.lower() != "meta_graph_api":
             continue
         page_id = source_page_id(source)

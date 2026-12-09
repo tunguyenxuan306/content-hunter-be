@@ -3,9 +3,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from ..db import get_db
-from ..core.auth import get_current_user, require_roles
+from ..core.auth import get_current_user
 from ..core.config import settings
 from ..models import ScanJob, Source, SourcePermission
+from ..services.access import require_owned_record, scope_to_user
+from ..services.notifications import audit
 from ..schemas import SourceCreate, SourceResponse, SourceUpdate
 from ..workers.tasks import scan_source_job
 
@@ -19,7 +21,7 @@ def list_sources(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    query = db.query(Source)
+    query = scope_to_user(db.query(Source), Source, user)
     if status_filter:
         query = query.filter(Source.status == status_filter.upper())
     if enabled is not None:
@@ -27,8 +29,8 @@ def list_sources(
     return query.order_by(Source.created_at.desc()).all()
 
 
-@router.post("", status_code=201)
-def create_source(payload: SourceCreate, db: Session = Depends(get_db), user=Depends(require_roles("admin"))):
+@router.post("", status_code=201, response_model=SourceResponse)
+def create_source(payload: SourceCreate, db: Session = Depends(get_db), user=Depends(get_current_user)):
     source_type = payload.source_type
     access_method = payload.access_method.lower()
     if source_type == "facebook_group" and access_method != "manual_import":
@@ -39,7 +41,12 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db), user=Dep
         status_value = "PENDING_PPCA"
     else:
         status_value = "CONNECTED"
-    source = Source(**payload.model_dump(exclude={"source_url"}), source_url=str(payload.source_url), status=status_value)
+    source = Source(
+        **payload.model_dump(exclude={"source_url"}),
+        source_url=str(payload.source_url),
+        status=status_value,
+        owner_user_id=user.id,
+    )
     db.add(source)
     if source_type == "facebook_page":
         db.flush()
@@ -48,16 +55,38 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db), user=Dep
             SourcePermission(source_id=source.id, permission="pages_read_engagement", granted=False),
             SourcePermission(source_id=source.id, permission="pages_read_user_content", granted=False),
         ])
+    db.flush()
+    audit(db, user.id, "source_created", "source", source.id, {"source_type": source.source_type})
     db.commit()
     db.refresh(source)
     return source
 
 
+@router.get("/jobs")
+def list_scan_jobs(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=10000),
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    query = db.query(ScanJob, Source).join(Source, Source.id == ScanJob.source_id)
+    if user.role != "admin":
+        query = query.filter(Source.owner_user_id == user.id)
+    return [{
+        "id": str(job.id),
+        "source_id": str(source.id),
+        "source_name": source.name,
+        "status": job.status,
+        "items_found": job.items_found,
+        "error_message": job.error_message,
+        "started_at": job.started_at,
+        "completed_at": job.completed_at,
+    } for job, source in query.order_by(ScanJob.started_at.desc()).offset(offset).limit(limit).all()]
+
+
 @router.get("/{source_id}")
 def source_detail(source_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    source = db.get(Source, source_id)
-    if not source:
-        raise HTTPException(404, "Source not found")
+    source = require_owned_record(db, Source, source_id, user)
     return {
         "source": SourceResponse.model_validate(source),
         "permissions": db.query(SourcePermission).filter_by(source_id=source.id).all(),
@@ -66,10 +95,8 @@ def source_detail(source_id: UUID, db: Session = Depends(get_db), user=Depends(g
 
 
 @router.patch("/{source_id}", response_model=SourceResponse)
-def update_source(source_id: UUID, payload: SourceUpdate, db: Session = Depends(get_db), user=Depends(require_roles("admin"))):
-    source = db.get(Source, source_id)
-    if not source:
-        raise HTTPException(404, "Source not found")
+def update_source(source_id: UUID, payload: SourceUpdate, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    source = require_owned_record(db, Source, source_id, user)
     values = payload.model_dump(exclude_unset=True, exclude_none=True)
     if "source_url" in values and values["source_url"] is not None:
         values["source_url"] = str(values["source_url"])
@@ -88,26 +115,24 @@ def update_source(source_id: UUID, payload: SourceUpdate, db: Session = Depends(
         source.error_message = "Nguồn Page công khai cần Meta phê duyệt PPCA và System User token trước khi quét."
     elif source.status != "ERROR":
         source.status = "CONNECTED" if source.access_method.lower() == "manual_import" else "PENDING_AUTHORIZATION"
+    audit(db, user.id, "source_updated", "source", source.id, {"changed_fields": sorted(values)})
     db.commit()
     db.refresh(source)
     return source
 
 
 @router.delete("/{source_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_source(source_id: UUID, db: Session = Depends(get_db), user=Depends(require_roles("admin"))):
-    source = db.get(Source, source_id)
-    if not source:
-        raise HTTPException(404, "Source not found")
+def delete_source(source_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    source = require_owned_record(db, Source, source_id, user)
     source.enabled = False
     source.status = "DISCONNECTED"
+    audit(db, user.id, "source_disconnected", "source", source.id)
     db.commit()
 
 
 @router.post("/{source_id}/scan", status_code=202)
-def request_scan(source_id: UUID, db: Session = Depends(get_db), user=Depends(require_roles("admin"))):
-    source = db.get(Source, source_id)
-    if not source:
-        raise HTTPException(404, "Source not found")
+def request_scan(source_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    source = require_owned_record(db, Source, source_id, user)
     if not source.enabled:
         raise HTTPException(409, "Disabled sources cannot be scanned")
     if source.source_type == "facebook_group" or source.access_method.lower() == "manual_import":
@@ -154,16 +179,21 @@ def request_scan(source_id: UUID, db: Session = Depends(get_db), user=Depends(re
         scan_source_job.delay(str(job.id))
     except Exception as exc:
         job.status = "FAILED"
-        job.error_message = f"Không gửi được tác vụ tới Celery: {str(exc)[:500]}"
+        job.error_message = "Could not enqueue source scan; verify Redis and the worker service."
         job.completed_at = datetime.now(timezone.utc)
+        audit(db, user.id, "source_scan_enqueue_failed", "scan_job", job.id, {"error_type": type(exc).__name__})
         db.commit()
         raise HTTPException(503, "Không thể đưa tác vụ quét vào hàng đợi. Hãy kiểm tra Redis và Celery Worker.") from exc
+    audit(db, user.id, "source_scan_requested", "scan_job", job.id, {"source_id": str(source.id)})
+    db.commit()
     return job
 
 
 @router.get("/jobs/{job_id}")
 def scan_job_status(job_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    job = db.get(ScanJob, job_id)
-    if not job:
+    row = db.query(ScanJob, Source).join(Source, Source.id == ScanJob.source_id).filter(
+        ScanJob.id == job_id
+    ).first()
+    if not row or (user.role != "admin" and row[1].owner_user_id != user.id):
         raise HTTPException(404, "Collection job not found")
-    return job
+    return row[0]

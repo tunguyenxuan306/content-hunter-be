@@ -11,6 +11,31 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=8)
 
 
+class AccountStatusUpdate(BaseModel):
+    is_active: bool
+
+
+class PasswordRecoveryRequest(BaseModel):
+    email: EmailStr
+
+
+class PasswordRecoveryComplete(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+    new_password: str = Field(min_length=12, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def password_fits_bcrypt_input_limit(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return value
+
+
+class EmergencyStopUpdate(BaseModel):
+    enabled: bool
+    resume_confirmation: str | None = Field(default=None, max_length=64)
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
@@ -22,6 +47,72 @@ class UserCreate(BaseModel):
     full_name: str
     language: str = "vi"
     timezone: str = "Asia/Ho_Chi_Minh"
+    admin_bootstrap_code: str | None = Field(default=None, max_length=256)
+
+
+class BrandProfileUpdate(BaseModel):
+    brand_name: str = Field(min_length=1, max_length=255)
+    business_description: str = Field(default="", max_length=5000)
+    industry: str = Field(default="", max_length=255)
+    products_services: list[str] = Field(default_factory=list, max_length=50)
+    target_audience: str = Field(default="", max_length=3000)
+    voice_tone: str = Field(default="", max_length=2000)
+    content_style: str = Field(default="", max_length=2000)
+    preferred_keywords: list[str] = Field(default_factory=list, max_length=50)
+    prohibited_keywords: list[str] = Field(default_factory=list, max_length=50)
+    key_messages: list[str] = Field(default_factory=list, max_length=50)
+    default_cta: str = Field(default="", max_length=1000)
+    contact_info: dict[str, str] = Field(default_factory=dict)
+    content_rules: str = Field(default="", max_length=5000)
+    verified_facts: list[str] = Field(default_factory=list, max_length=100)
+    language: Literal["vi", "en"] = "vi"
+
+    @field_validator(
+        "products_services", "preferred_keywords", "prohibited_keywords", "key_messages", "verified_facts"
+    )
+    @classmethod
+    def clean_list_values(cls, value: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in value if item.strip()]
+        if any(len(item) > 500 for item in cleaned):
+            raise ValueError("Brand profile list values must be 500 characters or fewer")
+        return cleaned
+
+    @field_validator("contact_info")
+    @classmethod
+    def validate_contact_info(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 30 or any(len(key) > 64 or len(item) > 500 for key, item in value.items()):
+            raise ValueError("Contact fields exceed the supported limits")
+        return {key.strip(): item.strip() for key, item in value.items() if key.strip()}
+
+
+class BrandProfileResponse(BrandProfileUpdate):
+    model_config = ConfigDict(from_attributes=True)
+    id: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+
+
+class BrandProfileEnvelope(BaseModel):
+    profile: BrandProfileResponse | None
+
+
+class AIContentRewriteRequest(BaseModel):
+    goal: str = Field(min_length=3, max_length=500)
+    confirm_external_processing: bool = False
+
+
+class AIContentRewriteResult(BaseModel):
+    title: str = Field(max_length=300)
+    body: str = Field(min_length=1, max_length=10000)
+    cta: str = Field(default="", max_length=1000)
+    hashtags: list[str] = Field(default_factory=list, max_length=30)
+    image_suggestion: str = Field(default="", max_length=1000)
+    topic: str = Field(default="", max_length=500)
+    marketing_goal: str = Field(default="", max_length=500)
+    source_inspiration: str = Field(default="", max_length=1000)
+    missing_information: list[str] = Field(default_factory=list, max_length=30)
+    facts_to_confirm: list[str] = Field(default_factory=list, max_length=30)
+    warnings: list[str] = Field(default_factory=list, max_length=30)
 
 
 class SourceCreate(BaseModel):
@@ -114,6 +205,11 @@ class MediaUpdate(BaseModel):
     position: int | None = Field(default=None, ge=0)
     usage_permissions: str | None = Field(default=None, min_length=1, max_length=2000)
     file_name: str | None = Field(default=None, min_length=1, max_length=255)
+    permission_status: Literal["PERMITTED", "UNVERIFIED", "NOT_PERMITTED"] | None = None
+    rights_basis: Literal["USER_UPLOAD", "LICENSED", "OWNER_PERMISSION", "AI_GENERATED"] | None = None
+    rights_holder: str | None = Field(default=None, max_length=255)
+    rights_evidence_url: HttpUrl | None = None
+    confirm_rights: bool = False
 
 
 class MediaOrderUpdate(BaseModel):

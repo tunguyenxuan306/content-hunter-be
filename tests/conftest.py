@@ -1,13 +1,14 @@
 import os
 from pathlib import Path
 from dotenv import dotenv_values
-from scripts.test_database_safety import validate_test_database_url
+from scripts.test_database_safety import resolve_test_database_url, validate_test_database_url
 
-test_database_url = os.environ.get("TEST_DATABASE_URL", "").strip()
+backend_env = Path(__file__).resolve().parents[1] / ".env"
+test_database_url = resolve_test_database_url(os.environ, backend_env)
 reset_confirmation = os.environ.get("CONTENT_HUNTER_ALLOW_TEST_DB_RESET", "")
 configured_app_database_url = os.environ.get("DATABASE_URL")
 if not configured_app_database_url:
-    configured_app_database_url = dotenv_values(Path(__file__).resolve().parents[1] / ".env").get("DATABASE_URL")
+    configured_app_database_url = dotenv_values(backend_env).get("DATABASE_URL")
 test_database_url = validate_test_database_url(
     test_database_url,
     configured_app_database_url,

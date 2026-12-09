@@ -2,13 +2,19 @@ from datetime import datetime, timedelta, timezone
 from collections import Counter
 import re
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, or_, update
 from sqlalchemy.orm import Session
 from ..core.auth import get_current_user
+from ..core.config import settings
+from ..core.limiter import limiter
 from ..db import get_db
-from ..models import Approval, MediaAsset, Post, Source, User
-from ..schemas import ApprovalDecision, BulkPostAction, PostCreate, PostEdit
+from ..models import Approval, MediaAsset, Post, ScheduledPost, Source, User
+from ..schemas import AIContentRewriteRequest, AIContentRewriteResult, ApprovalDecision, BulkPostAction, PostCreate, PostEdit
+from ..services.ai_editor import AIEditorInvalidResponse, AIEditorUnavailable, rewrite_with_brand
+from ..models import BrandProfile
+from ..services.access import require_owned_record, scope_to_user
+from ..services.notifications import audit
 
 router = APIRouter(prefix="/api/posts", tags=["content"])
 approval_router = APIRouter(prefix="/api/approvals", tags=["approvals"])
@@ -22,11 +28,18 @@ _STOP_WORDS = {
 }
 
 
-def serialize_post(post: Post, source_name: str, db: Session) -> dict:
+def serialize_post(post: Post, source_name: str, db: Session, user=None) -> dict:
     asset_ids = [UUID(str(item)) for item in (post.media_asset_ids or [])]
-    assets = db.query(MediaAsset).filter(
+    asset_query = db.query(MediaAsset).filter(
         MediaAsset.id.in_(asset_ids), MediaAsset.is_deleted.is_(False)
-    ).order_by(MediaAsset.position.asc()).all() if asset_ids else []
+    ) if asset_ids else None
+    if asset_query is not None and post.owner_user_id is not None:
+        asset_query = asset_query.filter(MediaAsset.owner_user_id == post.owner_user_id)
+    elif asset_query is not None and user is not None and user.role == "admin":
+        asset_query = asset_query.filter(MediaAsset.owner_user_id.is_(None))
+    if asset_query is not None and user is not None:
+        asset_query = scope_to_user(asset_query, MediaAsset, user)
+    assets = asset_query.order_by(MediaAsset.position.asc()).all() if asset_query is not None else []
     return {
         "id": post.id,
         "source_id": post.source_id,
@@ -50,10 +63,25 @@ def serialize_post(post: Post, source_name: str, db: Session) -> dict:
             "height": asset.height,
             "position": asset.position,
             "permission_status": asset.permission_status,
+            "rights_basis": asset.rights_basis,
+            "rights_holder": asset.rights_holder,
+            "rights_evidence_url": asset.rights_evidence_url,
             "thumbnail_url": f"/api/media/{asset.id}/thumbnail",
             "file_url": f"/api/media/{asset.id}/file",
         } for asset in assets],
     }
+
+
+def _cancel_queued_schedules(db: Session, post_id: UUID) -> int:
+    schedules = db.query(ScheduledPost).filter(
+        ScheduledPost.post_id == post_id,
+        ScheduledPost.status == "QUEUED",
+    ).all()
+    for scheduled in schedules:
+        scheduled.status = "CANCELLED"
+        scheduled.claim_token = None
+        scheduled.claimed_at = None
+    return len(schedules)
 
 
 @router.get("")
@@ -72,6 +100,7 @@ def list_posts(
     user=Depends(get_current_user),
 ):
     query = db.query(Post, Source.name).join(Source, Source.id == Post.source_id)
+    query = scope_to_user(query, Post, user)
     if not include_deleted:
         query = query.filter(Post.deleted_at.is_(None))
     if source_id:
@@ -101,7 +130,7 @@ def list_posts(
     ordering = Post.collected_at.asc() if sort == "asc" else Post.collected_at.desc()
     rows = query.order_by(ordering).offset((page - 1) * page_size).limit(page_size).all()
     return {
-        "items": [serialize_post(post, name, db) for post, name in rows],
+        "items": [serialize_post(post, name, db, user) for post, name in rows],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -118,7 +147,9 @@ def post_analytics(
     """Summarize posts collected from Meta Graph API; imported/manual records are excluded."""
     now = datetime.now(timezone.utc)
     since = now - timedelta(days=days)
-    rows = db.query(Post, Source.name).join(Source, Source.id == Post.source_id).filter(
+    rows_query = db.query(Post, Source.name).join(Source, Source.id == Post.source_id)
+    rows_query = scope_to_user(rows_query, Post, user)
+    rows = rows_query.filter(
         Source.access_method == "meta_graph_api",
         Source.source_type.in_(["facebook_page", "external"]),
         Post.deleted_at.is_(None),
@@ -181,8 +212,8 @@ def post_analytics(
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_post(payload: PostCreate, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    source = db.get(Source, payload.source_id)
-    if not source or not source.enabled:
+    source = require_owned_record(db, Source, payload.source_id, user)
+    if not source.enabled:
         raise HTTPException(404, "Enabled source not found")
     if source.status in {"UNSUPPORTED", "DISCONNECTED", "ERROR"}:
         raise HTTPException(409, f"Source cannot accept content in state {source.status}")
@@ -193,11 +224,18 @@ def create_post(payload: PostCreate, db: Session = Depends(get_db), user=Depends
         raise HTTPException(422, "Duplicate media identifiers are not allowed")
     assets = []
     for asset_id in payload.media_asset_ids:
-        asset = db.get(MediaAsset, asset_id)
+        asset = require_owned_record(db, MediaAsset, asset_id, user)
         if not asset or asset.is_deleted or asset.permission_status != "PERMITTED":
             raise HTTPException(422, "Each selected media file must exist and be permitted for use")
+        expected_owner_id = source.owner_user_id or user.id
+        if asset.owner_user_id != expected_owner_id and not (
+            user.role == "admin" and asset.owner_user_id is None and source.owner_user_id is None
+        ):
+            raise HTTPException(422, "Selected media must belong to the same user as this source")
         assets.append(asset)
+    post_owner_user_id = source.owner_user_id or user.id
     post = Post(
+        owner_user_id=post_owner_user_id,
         source_id=payload.source_id,
         external_post_id=payload.external_post_id,
         original_content=payload.original_content,
@@ -212,22 +250,21 @@ def create_post(payload: PostCreate, db: Session = Depends(get_db), user=Depends
         asset.position = index
     db.commit()
     db.refresh(post)
-    return serialize_post(post, source.name, db)
+    return serialize_post(post, source.name, db, user)
 
 
 @router.get("/{post_id}")
 def get_post(post_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    row = db.query(Post, Source.name).join(Source).filter(Post.id == post_id, Post.deleted_at.is_(None)).first()
+    post = require_owned_record(db, Post, post_id, user)
+    row = db.query(Post, Source.name).join(Source).filter(Post.id == post.id).first()
     if not row:
         raise HTTPException(404, "Post not found")
-    return serialize_post(row[0], row[1], db)
+    return serialize_post(row[0], row[1], db, user)
 
 
 @router.patch("/{post_id}")
 def edit_post(post_id: UUID, payload: PostEdit, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    post = db.get(Post, post_id)
-    if not post or post.deleted_at:
-        raise HTTPException(404, "Post not found")
+    post = require_owned_record(db, Post, post_id, user)
     media_ids = [str(item) for item in (payload.media_asset_ids if payload.media_asset_ids is not None else [
         UUID(str(item)) for item in (post.media_asset_ids or [])
     ])]
@@ -240,6 +277,8 @@ def edit_post(post_id: UUID, payload: PostEdit, db: Session = Depends(get_db), u
     ).all() if media_ids else []
     if len(assets) != len(media_ids):
         raise HTTPException(422, "All selected media files must exist and be permitted")
+    if any(asset.owner_user_id != post.owner_user_id for asset in assets):
+        raise HTTPException(422, "Selected media must belong to the same user as this post")
     old_asset_ids = [UUID(str(item)) for item in (post.media_asset_ids or [])]
     old_assets = db.query(MediaAsset).filter(MediaAsset.id.in_(old_asset_ids)).all() if old_asset_ids else []
     result = db.execute(
@@ -264,88 +303,189 @@ def edit_post(post_id: UUID, payload: PostEdit, db: Session = Depends(get_db), u
     for position, identifier in enumerate(media_ids):
         by_id[identifier].post_id = post.id
         by_id[identifier].position = position
+    _cancel_queued_schedules(db, post.id)
+    audit(db, user.id, "post_edited", "post", post.id, {"edit_version": payload.expected_version + 1})
     db.commit()
     post = db.get(Post, post_id)
     source = db.get(Source, post.source_id)
-    return serialize_post(post, source.name, db)
+    return serialize_post(post, source.name, db, user)
+
+
+@router.post("/{post_id}/rewrite", response_model=AIContentRewriteResult)
+@limiter.limit("5/minute")
+async def rewrite_post(
+    request: Request,
+    post_id: UUID,
+    payload: AIContentRewriteRequest,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    if not payload.confirm_external_processing:
+        raise HTTPException(422, "Confirm that this post and Brand Profile may be sent to the configured AI provider")
+    if not settings.ai_content_enabled or not settings.openai_api_key:
+        raise HTTPException(503, {
+            "code": "ai_not_configured",
+            "message": "AI editing is disabled until an operator configures an approved provider and server-side credentials.",
+        })
+    post = require_owned_record(db, Post, post_id, user)
+    if post.status not in {"COLLECTED", "EDITING", "REJECTED"}:
+        raise HTTPException(409, "Return this post to editing before requesting a new draft")
+    profile = db.query(BrandProfile).filter_by(user_id=user.id).first()
+    if not profile:
+        raise HTTPException(409, {
+            "code": "brand_profile_required",
+            "message": "Save a Brand Profile before requesting an AI rewrite.",
+        })
+    try:
+        result = await rewrite_with_brand(
+            source_text=post.original_content,
+            brand_profile={
+                "brand_name": profile.brand_name,
+                "business_description": profile.business_description,
+                "industry": profile.industry,
+                "products_services": profile.products_services or [],
+                "target_audience": profile.target_audience,
+                "voice_tone": profile.voice_tone,
+                "content_style": profile.content_style,
+                "preferred_keywords": profile.preferred_keywords or [],
+                "prohibited_keywords": profile.prohibited_keywords or [],
+                "key_messages": profile.key_messages or [],
+                "default_cta": profile.default_cta,
+                "contact_info": profile.contact_info or {},
+                "content_rules": profile.content_rules,
+                "verified_facts": profile.verified_facts or [],
+                "language": profile.language,
+            },
+            goal=payload.goal,
+        )
+    except AIEditorUnavailable as exc:
+        audit(db, user.id, "ai_draft_failed", "post", post.id, {"error_code": "ai_provider_unavailable"})
+        db.commit()
+        raise HTTPException(503, {"code": "ai_provider_unavailable", "message": str(exc)}) from exc
+    except AIEditorInvalidResponse as exc:
+        audit(db, user.id, "ai_draft_failed", "post", post.id, {"error_code": "ai_draft_rejected"})
+        db.commit()
+        raise HTTPException(422, {"code": "ai_draft_rejected", "message": str(exc)}) from exc
+    audit(db, user.id, "ai_draft_generated", "post", post.id, {
+        "provider": "openai",
+        "model": settings.openai_model,
+        "content_version": post.edit_version,
+    })
+    db.commit()
+    return result
 
 
 @router.post("/{post_id}/submit-review")
 def submit_for_review(post_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    post = db.get(Post, post_id)
-    if not post or post.deleted_at:
-        raise HTTPException(404, "Post not found")
+    post = require_owned_record(db, Post, post_id, user)
     if post.status not in {"COLLECTED", "EDITING", "REJECTED"}:
         raise HTTPException(409, "Post cannot be submitted for review from its current state")
     post.status = "PENDING_REVIEW"
+    audit(db, user.id, "post_submitted_for_review", "post", post.id, {"content_version": post.edit_version})
     db.commit()
     return {"id": str(post.id), "status": post.status}
 
 
 @router.post("/{post_id}/archive")
 def archive_post(post_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    post = db.get(Post, post_id)
-    if not post or post.deleted_at:
-        raise HTTPException(404, "Post not found")
+    post = require_owned_record(db, Post, post_id, user)
     post.status = "ARCHIVED"
+    _cancel_queued_schedules(db, post.id)
+    audit(db, user.id, "post_archived", "post", post.id)
     db.commit()
     return {"id": str(post.id), "status": post.status}
 
 
 @router.delete("/{post_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_post(post_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    post = db.get(Post, post_id)
-    if not post or post.deleted_at:
-        raise HTTPException(404, "Post not found")
+    post = require_owned_record(db, Post, post_id, user)
     post.status = "ARCHIVED"
     post.deleted_at = datetime.now(timezone.utc)
+    _cancel_queued_schedules(db, post.id)
+    audit(db, user.id, "post_deleted", "post", post.id)
     db.commit()
 
 
 @router.post("/bulk")
 def bulk_action(payload: BulkPostAction, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    posts = db.query(Post).filter(Post.id.in_(payload.post_ids), Post.deleted_at.is_(None)).all()
+    query = db.query(Post).filter(Post.id.in_(payload.post_ids), Post.deleted_at.is_(None))
+    posts = scope_to_user(query, Post, user).all()
     if len(posts) != len(set(payload.post_ids)):
         raise HTTPException(404, "One or more posts were not found")
     now = datetime.now(timezone.utc)
     for post in posts:
         if payload.action in {"archive", "delete"}:
             post.status = "ARCHIVED"
+            _cancel_queued_schedules(db, post.id)
             if payload.action == "delete":
                 post.deleted_at = now
         elif post.status in {"COLLECTED", "EDITING", "REJECTED"}:
             post.status = "PENDING_REVIEW"
         else:
             raise HTTPException(409, f"Post {post.id} cannot be submitted for review")
+    audit(db, user.id, "posts_bulk_action", "post", None, {"action": payload.action, "count": len(posts)})
     db.commit()
     return {"updated": len(posts), "action": payload.action}
 
 
 def _decision(post_id: UUID, decision: str, payload: ApprovalDecision, db: Session, user):
-    post = db.get(Post, post_id)
-    if not post or post.deleted_at:
-        raise HTTPException(404, "Post not found")
+    post = require_owned_record(db, Post, post_id, user)
     valid_states = {"PENDING_REVIEW"} if decision in {"APPROVED", "REJECTED"} else {"PENDING_REVIEW", "REJECTED"}
     if post.status not in valid_states:
         raise HTTPException(409, "Post is not awaiting this review action")
+    media_snapshot = []
+    if decision == "APPROVED" and post.media_asset_ids:
+        ids = [UUID(str(item)) for item in post.media_asset_ids]
+        assets = db.query(MediaAsset).filter(
+            MediaAsset.id.in_(ids), MediaAsset.is_deleted.is_(False)
+        ).all()
+        if len(assets) != len(ids) or any(
+            asset.permission_status != "PERMITTED"
+            or asset.owner_user_id != post.owner_user_id
+            or not asset.rights_basis
+            or not asset.rights_confirmed_by_user_id
+            or not asset.rights_confirmed_at
+            for asset in assets
+        ):
+            raise HTTPException(409, "Remove or verify every image before approving this post")
+        media_snapshot = [{
+            "id": str(asset.id),
+            "permission_status": asset.permission_status,
+            "provenance": asset.provenance,
+            "usage_permissions": asset.usage_permissions,
+            "rights_basis": asset.rights_basis,
+            "rights_holder": asset.rights_holder,
+            "rights_evidence_url": asset.rights_evidence_url,
+            "confirmed_by_user_id": str(asset.rights_confirmed_by_user_id),
+            "confirmed_at": asset.rights_confirmed_at.isoformat(),
+        } for asset in assets]
     post.status = decision
-    db.add(Approval(post_id=post.id, user_id=user.id, decision=decision, note=payload.note))
+    db.add(Approval(
+        post_id=post.id,
+        user_id=user.id,
+        decision=decision,
+        note=payload.note,
+        content_version=post.edit_version,
+        media_rights_snapshot=media_snapshot,
+    ))
+    audit(db, user.id, f"post_{decision.lower()}", "post", post.id, {"content_version": post.edit_version})
     db.commit()
     return {"id": str(post.id), "status": post.status}
 
 
 @approval_router.get("")
 def list_pending_approvals(db: Session = Depends(get_db), user=Depends(get_current_user)):
-    rows = db.query(Post, Source.name).join(Source).filter(
+    query = db.query(Post, Source.name).join(Source)
+    query = scope_to_user(query, Post, user)
+    rows = query.filter(
         Post.status == "PENDING_REVIEW", Post.deleted_at.is_(None)
     ).order_by(Post.collected_at.asc()).all()
-    return [serialize_post(post, name, db) for post, name in rows]
+    return [serialize_post(post, name, db, user) for post, name in rows]
 
 
 @approval_router.get("/{post_id}/history")
 def approval_history(post_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    if not db.get(Post, post_id):
-        raise HTTPException(404, "Post not found")
+    post = require_owned_record(db, Post, post_id, user)
     rows = db.query(Approval, User.full_name, User.email).join(User).filter(
         Approval.post_id == post_id
     ).order_by(Approval.created_at.desc()).all()
@@ -353,6 +493,8 @@ def approval_history(post_id: UUID, db: Session = Depends(get_db), user=Depends(
         "id": str(approval.id),
         "decision": approval.decision,
         "note": approval.note,
+        "content_version": approval.content_version,
+        "media_rights_snapshot": approval.media_rights_snapshot or [],
         "user_name": name,
         "user_email": email,
         "created_at": approval.created_at,

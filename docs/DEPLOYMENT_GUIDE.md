@@ -25,6 +25,8 @@ This guide reflects repository configuration and the URLs supplied for the proje
 - The GitHub Actions workflow `.github/workflows/backend-postgres-tests.yml` runs all backend tests against its own ephemeral `content_hunter_test` PostgreSQL 16 service. It does not configure `DATABASE_URL`; the test guard also refuses matching app/test database names, including host aliases.
 - Worker/Beat production health and the Render manifest deployment were not checked. No production service was changed in this review.
 
+For an empty production database, set a high-entropy `ADMIN_BOOTSTRAP_SECRET` in the backend's private environment before the first administrator signs up. Enter that one-time code in the registration form over HTTPS, then remove the secret from the service environment after the admin account exists. If the database is empty and the secret is absent or incorrect, production registration fails closed; later registrations receive only the editor role. Do not put the code in a URL, source file, screenshot, or shared log.
+
 ## Release checks
 
 1. Confirm Vercel rewrite points to the current Render backend.

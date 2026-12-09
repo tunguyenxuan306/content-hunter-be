@@ -23,7 +23,7 @@ def test_health():
 def test_test_database_is_migrated_to_the_preserved_phase_three_head():
     with engine.connect() as connection:
         revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert revision == "20261207_phase3_pub"
+    assert revision == "20261210_brand_ownership"
 
 
 def test_health_reports_database_unavailable_without_leaking_connection_details(monkeypatch):

@@ -13,6 +13,14 @@ class Settings(BaseSettings):
     jwt_secret: str = "change-this-in-production"
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 60
+    # One-time secret used only to authorize the first production admin signup.
+    admin_bootstrap_secret: str = ""
+    email_smtp_host: str = ""
+    email_smtp_port: int = 587
+    email_smtp_username: str = ""
+    email_smtp_password: str = ""
+    email_from_address: str = ""
+    email_smtp_starttls: bool = True
     cors_origins: str = "http://localhost:3000"
     credential_encryption_key: str = ""
     meta_app_id: str = ""
@@ -33,6 +41,9 @@ class Settings(BaseSettings):
     s3_secret_key: str = ""
     s3_bucket: str = ""
     max_upload_bytes: int = 10485760
+    ai_content_enabled: bool = False
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -64,6 +75,8 @@ class Settings(BaseSettings):
     def validate_production_secrets(self):
         if self.render_deployment and self.environment.lower() not in {"prod", "production"}:
             raise ValueError("Render deployments require ENVIRONMENT=production.")
+        if self.ai_content_enabled and not self.openai_api_key:
+            raise ValueError("AI_CONTENT_ENABLED requires OPENAI_API_KEY to be configured on the server.")
         if self.environment.lower() not in {"prod", "production"}:
             return self
         if self.jwt_secret == "change-this-in-production" or len(self.jwt_secret) < 32:

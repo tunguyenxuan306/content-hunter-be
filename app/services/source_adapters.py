@@ -64,6 +64,7 @@ def _engagement_metrics(item: dict) -> dict | None:
 def _managed_page_token(source: Source, page_id: str, db) -> tuple[str, ConnectedAccount]:
     page = db.query(Page).filter(
         Page.external_id == page_id,
+        Page.owner_user_id == source.owner_user_id if source.owner_user_id else Page.owner_user_id.is_not(None),
         Page.is_connected.is_(True),
         Page.connection_status == "CONNECTED",
     ).first()

@@ -1,6 +1,15 @@
 """Fail-closed validation for the PostgreSQL database the test fixture resets."""
 
 from sqlalchemy.engine import make_url
+from pathlib import Path
+from dotenv import dotenv_values
+
+
+def resolve_test_database_url(process_environment: dict[str, str], env_file: Path) -> str:
+    """Read only TEST_DATABASE_URL; never substitute the application URL."""
+    if "TEST_DATABASE_URL" in process_environment:
+        return process_environment["TEST_DATABASE_URL"].strip()
+    return (dotenv_values(env_file).get("TEST_DATABASE_URL") or "").strip()
 
 
 def validate_test_database_url(
@@ -21,8 +30,9 @@ def validate_test_database_url(
         test_database.get_backend_name() != "postgresql"
         or not test_database.database
         or not test_database.database.lower().endswith("_test")
+        or not test_database.host
     ):
-        raise RuntimeError("Tests only run against a dedicated PostgreSQL database ending in '_test'.")
+        raise RuntimeError("Tests only run against a PostgreSQL host and dedicated database ending in '_test'.")
     if reset_confirmation != "1":
         raise RuntimeError(
             "Set CONTENT_HUNTER_ALLOW_TEST_DB_RESET=1 to confirm that TEST_DATABASE_URL is disposable."
@@ -41,5 +51,12 @@ def validate_test_database_url(
         if app_database.database and app_database.database.lower() == test_database.database.lower():
             raise RuntimeError(
                 "TEST_DATABASE_URL uses the same database name as DATABASE_URL; refusing to reset it."
+            )
+        test_host = (test_database.host or "").rstrip(".").lower()
+        app_host = (app_database.host or "").rstrip(".").lower()
+        loopback_hosts = {"localhost", "127.0.0.1", "::1"}
+        if test_host and test_host == app_host and test_host not in loopback_hosts:
+            raise RuntimeError(
+                "TEST_DATABASE_URL points to the same non-local PostgreSQL host as DATABASE_URL; refusing to reset it."
             )
     return candidate

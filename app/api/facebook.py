@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 from ..core.auth import get_current_user, require_roles
 from ..core.config import settings
@@ -217,7 +217,10 @@ async def oauth_callback(
 
         candidate_source_ids = {
             page_id
-            for source in db.query(Source).filter(Source.source_type == "facebook_page").all()
+            for source in db.query(Source).filter(
+                Source.source_type == "facebook_page",
+                or_(Source.owner_user_id == user_id, Source.owner_user_id.is_(None)),
+            ).all()
             if source.access_method.lower() == "meta_graph_api"
             and (page_id := source_page_id(source)) is not None
         }
@@ -263,6 +266,7 @@ async def oauth_callback(
         ).update({Page.token_reference: account.id}, synchronize_session=False)
         sync_managed_page_sources(
             db,
+            owner_user_id=user_id,
             candidate_page_ids=prior_page_ids.union(saved_page_ids, candidate_source_ids),
             returned_page_ids=saved_page_ids,
             readable_page_ids=readable_page_ids,
@@ -333,6 +337,8 @@ def facebook_destination(db: Session = Depends(get_db), user=Depends(get_current
     page = selected_page(db)
     if not page:
         raise HTTPException(409, {"code": "facebook_page_not_selected", "message": "No authorized Facebook Page is selected."})
+    if user.role != "admin" and page.owner_user_id != user.id:
+        raise HTTPException(404, "Selected destination Page not found")
     return {"selected_page_id": str(page.id), "name": page.name}
 
 
@@ -437,7 +443,10 @@ async def check_connection(
         page.is_selected = page.external_id == prior_selected and page.external_id in seen
     candidate_source_ids = {
         page_id
-        for source in db.query(Source).filter(Source.source_type == "facebook_page").all()
+        for source in db.query(Source).filter(
+            Source.source_type == "facebook_page",
+            or_(Source.owner_user_id == user.id, Source.owner_user_id.is_(None)),
+        ).all()
         if source.access_method.lower() == "meta_graph_api"
         and (page_id := source_page_id(source)) is not None
     }
@@ -455,6 +464,7 @@ async def check_connection(
                 feed_errors[page_id] = exc.code if _SAFE_OAUTH_ERROR_CODE.fullmatch(exc.code) else "META_PAGE_ACCESS_DENIED"
     sync_managed_page_sources(
         db,
+        owner_user_id=user.id,
         candidate_page_ids=candidate_source_ids,
         returned_page_ids=seen,
         readable_page_ids=readable_page_ids,

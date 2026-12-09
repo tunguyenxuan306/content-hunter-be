@@ -7,7 +7,7 @@ import pytest
 from app.main import app
 from app.core.config import settings
 from app.db import SessionLocal
-from app.models import Page, User
+from app.models import ConnectedAccount, Page, User
 from app.services.storage import PersistentStorageUnavailable, _client
 
 client = TestClient(app, base_url="https://testserver")
@@ -67,7 +67,7 @@ def test_source_crud_and_unsupported_group_status():
     assert client.get(f"/api/sources/{created['id']}", headers=headers).status_code == 200
 
 
-def test_editor_role_cannot_manage_source_configuration():
+def test_editor_can_manage_only_their_own_manual_sources():
     email = f"{uuid.uuid4().hex}@example.com"
     password = "StrongPassword123!"
     assert client.post("/api/auth/register", json={
@@ -77,12 +77,167 @@ def test_editor_role_cannot_manage_source_configuration():
         "language": "en",
     }).status_code == 201
     token = client.post("/api/auth/login", json={"email": email, "password": password}).json()["access_token"]
-    response = client.post("/api/sources", headers={"Authorization": f"Bearer {token}"}, json={
+    headers = {"Authorization": f"Bearer {token}"}
+    response = client.post("/api/sources", headers=headers, json={
         "name": "No admin access",
         "source_url": "https://example.com",
         "source_type": "external",
+        "access_method": "manual_import",
     })
-    assert response.status_code == 403
+    assert response.status_code == 201
+    source_id = response.json()["id"]
+    assert client.get(f"/api/sources/{source_id}", headers=headers).status_code == 200
+
+    other_email = f"{uuid.uuid4().hex}@example.com"
+    assert client.post("/api/auth/register", json={
+        "email": other_email,
+        "password": password,
+        "full_name": "Another Editor",
+        "language": "en",
+    }).status_code == 201
+    other_token = client.post("/api/auth/login", json={
+        "email": other_email,
+        "password": password,
+    }).json()["access_token"]
+    other_headers = {"Authorization": f"Bearer {other_token}"}
+    assert source_id not in {item["id"] for item in client.get("/api/sources", headers=other_headers).json()}
+    assert client.get(f"/api/sources/{source_id}", headers=other_headers).status_code == 404
+    assert client.patch(f"/api/sources/{source_id}", headers=other_headers, json={"name": "Hijack"}).status_code == 404
+
+
+def test_editor_content_approvals_and_dashboard_are_owner_scoped():
+    accounts = []
+    for name in ("Content Owner", "Other Editor"):
+        email = f"{uuid.uuid4().hex}@example.com"
+        password = "StrongPassword123!"
+        assert client.post("/api/auth/register", json={
+            "email": email,
+            "password": password,
+            "full_name": name,
+            "language": "en",
+        }).status_code == 201
+        db = SessionLocal()
+        try:
+            account_row = db.query(User).filter_by(email=email).one()
+            account_row.role = "editor"
+            db.commit()
+        finally:
+            db.close()
+        token = client.post("/api/auth/login", json={"email": email, "password": password}).json()["access_token"]
+        accounts.append({"Authorization": f"Bearer {token}"})
+
+    owner_headers, other_headers = accounts
+    owner_source = source(owner_headers)
+    post_response = client.post("/api/posts", headers=owner_headers, json={
+        "source_id": owner_source["id"],
+        "external_post_id": f"manual-{uuid.uuid4().hex}",
+        "original_content": "Reference text supplied by the owner.",
+        "source_url": "https://example.com/reference",
+        "original_publication_date": datetime.now(timezone.utc).isoformat(),
+    })
+    assert post_response.status_code == 201
+    post_id = post_response.json()["id"]
+
+    assert client.get("/api/posts", headers=other_headers).json()["total"] == 0
+    assert client.get(f"/api/posts/{post_id}", headers=other_headers).status_code == 404
+    assert client.post(f"/api/posts/{post_id}/submit-review", headers=other_headers).status_code == 404
+    assert client.post("/api/schedule/now", headers=other_headers, json={"post_id": post_id}).status_code == 404
+
+    assert client.post(f"/api/posts/{post_id}/submit-review", headers=owner_headers).status_code == 200
+    assert client.get("/api/approvals", headers=other_headers).json() == []
+    assert client.get(f"/api/approvals/{post_id}/history", headers=other_headers).status_code == 404
+    summary = client.get("/api/dashboard/summary", headers=other_headers).json()
+    assert summary["active_sources"] == 0
+    assert summary["pending_review"] == 0
+
+
+def test_editor_cannot_discover_an_administrators_selected_destination_page():
+    admin_headers = account()
+    email = f"{uuid.uuid4().hex}@example.com"
+    password = "StrongPassword123!"
+    registration = client.post("/api/auth/register", json={
+        "email": email, "password": password, "full_name": "Editor", "language": "en",
+    })
+    assert registration.status_code == 201
+    token = client.post("/api/auth/login", json={"email": email, "password": password}).json()["access_token"]
+    editor_headers = {"Authorization": f"Bearer {token}"}
+    db = SessionLocal()
+    try:
+        db.query(Page).update({Page.is_selected: False})
+        admin_email = client.get("/api/auth/me", headers=admin_headers).json()["email"]
+        admin = db.query(User).filter_by(email=admin_email).one()
+        account_row = ConnectedAccount(
+            user_id=admin.id,
+            provider="meta",
+            encrypted_credentials="unused-by-destination-lookup",
+            granted_permissions=[],
+        )
+        db.add(account_row)
+        db.flush()
+        db.add(Page(
+            external_id=f"page-{uuid.uuid4().hex}",
+            name="Admin private destination",
+            owner_user_id=admin.id,
+            token_reference=account_row.id,
+            is_connected=True,
+            connection_status="CONNECTED",
+            is_selected=True,
+        ))
+        db.commit()
+    finally:
+        db.close()
+    assert client.get("/api/facebook/destination", headers=admin_headers).status_code == 200
+    assert client.get("/api/facebook/destination", headers=editor_headers).status_code == 404
+
+
+def test_brand_profile_is_saved_per_user_and_not_shared():
+    headers = []
+    for name in ("Brand Owner", "Second Editor"):
+        email = f"{uuid.uuid4().hex}@example.com"
+        password = "StrongPassword123!"
+        assert client.post("/api/auth/register", json={
+            "email": email,
+            "password": password,
+            "full_name": name,
+            "language": "vi",
+        }).status_code == 201
+        db = SessionLocal()
+        try:
+            user = db.query(User).filter_by(email=email).one()
+            user.role = "editor"
+            db.commit()
+        finally:
+            db.close()
+        token = client.post("/api/auth/login", json={"email": email, "password": password}).json()["access_token"]
+        headers.append({"Authorization": f"Bearer {token}"})
+
+    owner_headers, other_headers = headers
+    profile = {
+        "brand_name": "Verified Brand",
+        "business_description": "Provides language classes.",
+        "industry": "Education",
+        "products_services": ["English classes"],
+        "target_audience": "Adult learners",
+        "voice_tone": "Clear and supportive",
+        "content_style": "Short educational posts",
+        "preferred_keywords": ["practice"],
+        "prohibited_keywords": ["guaranteed fluency"],
+        "key_messages": ["Learn at your pace"],
+        "default_cta": "Learn more",
+        "contact_info": {"phone": "Only if verified"},
+        "content_rules": "Never invent prices or guarantees.",
+        "verified_facts": ["Online classes are available."],
+        "language": "en",
+    }
+    saved = client.put("/api/brands/me", headers=owner_headers, json=profile)
+    assert saved.status_code == 200
+    assert saved.json()["brand_name"] == "Verified Brand"
+    own_read = client.get("/api/brands/me", headers=owner_headers)
+    assert own_read.status_code == 200
+    assert own_read.json()["profile"]["verified_facts"] == ["Online classes are available."]
+    other_read = client.get("/api/brands/me", headers=other_headers)
+    assert other_read.status_code == 200
+    assert other_read.json()["profile"] is None
 
 
 def test_content_duplicate_edit_preservation_filters_and_approval():
