@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import logging
+import re
 import secrets
 from urllib.parse import urlencode
 from uuid import UUID
@@ -19,16 +21,21 @@ from ..models import (
     Page,
     Post,
     ScheduledPost,
+    Source,
 )
 from ..schemas import FacebookPageSelection
 from ..services.notifications import audit, notify_user
+from ..services.frontend_redirect import facebook_settings_redirect_url
+from ..services.facebook_sources import source_page_id, sync_managed_page_sources
 from ..services.scheduling import selected_page
 from ..services.token_vault import TokenVaultError, decrypt_credentials, encrypt_credentials
 
 router = APIRouter(prefix="/api/facebook", tags=["facebook"])
+logger = logging.getLogger(__name__)
 OAUTH_COOKIE = "content_hunter_meta_oauth"
 OAUTH_SCOPES = ("pages_show_list", "pages_read_engagement", "pages_manage_posts")
 REQUIRED_PUBLISH_SCOPES = {"pages_show_list", "pages_manage_posts"}
+_SAFE_OAUTH_ERROR_CODE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _validate_oauth_setup() -> None:
@@ -41,9 +48,19 @@ def _validate_oauth_setup() -> None:
 
 
 def _frontend_redirect(locale: str, **params: str) -> RedirectResponse:
-    query = urlencode(params)
-    base = settings.frontend_base_url.rstrip("/")
-    return RedirectResponse(f"{base}/{locale}/settings/facebook?{query}", status_code=303)
+    location = facebook_settings_redirect_url(
+        settings.environment,
+        settings.frontend_base_url,
+        locale,
+        **params,
+    )
+    return RedirectResponse(location, status_code=303)
+
+
+def _invalid_oauth_state_redirect() -> RedirectResponse:
+    # Keep state validation strict while returning only a safe, generic UI error.
+    # Do not clear the cookie here: an unsolicited callback must not cancel a pending flow.
+    return _frontend_redirect("vi", status="error", reason="invalid_oauth_state")
 
 
 def _safe_permission_state(account: ConnectedAccount | None) -> list[dict]:
@@ -114,28 +131,34 @@ async def oauth_callback(
 ):
     cookie_state = request.cookies.get(OAUTH_COOKIE, "")
     if not state or not cookie_state or not hmac.compare_digest(state, cookie_state):
-        raise HTTPException(400, {"code": "invalid_oauth_state", "message": "OAuth state validation failed."})
+        return _invalid_oauth_state_redirect()
     state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
     now = datetime.now(timezone.utc)
-    oauth_state = db.query(FacebookOAuthState).filter(
-        FacebookOAuthState.state_hash == state_hash,
-        FacebookOAuthState.expires_at > now,
-        FacebookOAuthState.consumed_at.is_(None),
-    ).with_for_update().first()
-    if not oauth_state:
-        raise HTTPException(400, {"code": "invalid_oauth_state", "message": "OAuth state is expired or has already been used."})
-    # One-time consumption is persisted before any external request.
-    consumed = db.execute(update(FacebookOAuthState).where(
-        FacebookOAuthState.id == oauth_state.id,
-        FacebookOAuthState.consumed_at.is_(None),
-        FacebookOAuthState.expires_at > now,
-    ).values(consumed_at=now).execution_options(synchronize_session=False))
-    if consumed.rowcount != 1:
+    try:
+        oauth_state = db.query(FacebookOAuthState).filter(
+            FacebookOAuthState.state_hash == state_hash,
+            FacebookOAuthState.expires_at > now,
+            FacebookOAuthState.consumed_at.is_(None),
+        ).with_for_update().first()
+        if not oauth_state:
+            db.rollback()
+            return _invalid_oauth_state_redirect()
+        # One-time consumption is persisted before any external request.
+        consumed = db.execute(update(FacebookOAuthState).where(
+            FacebookOAuthState.id == oauth_state.id,
+            FacebookOAuthState.consumed_at.is_(None),
+            FacebookOAuthState.expires_at > now,
+        ).values(consumed_at=now).execution_options(synchronize_session=False))
+        if consumed.rowcount != 1:
+            db.rollback()
+            return _invalid_oauth_state_redirect()
+        locale = oauth_state.locale
+        user_id = oauth_state.user_id
+        db.commit()
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(400, {"code": "invalid_oauth_state", "message": "OAuth state has already been used."})
-    locale = oauth_state.locale
-    user_id = oauth_state.user_id
-    db.commit()
+        logger.error("Facebook OAuth state persistence failed (%s)", type(exc).__name__)
+        return _frontend_redirect("vi", status="error", reason="oauth_callback_failed")
     if error or not code:
         redirect = _frontend_redirect(locale, status="denied")
         redirect.delete_cookie(OAUTH_COOKIE, path="/api/facebook/oauth/callback")
@@ -152,6 +175,9 @@ async def oauth_callback(
             if row.get("status") == "granted" and isinstance(row.get("permission"), str)
         })
         pages = await client.get_pages(user_token) if "pages_show_list" in granted_permissions else []
+        prior_page_ids = {
+            row[0] for row in db.query(Page.external_id).filter_by(owner_user_id=user_id).all()
+        }
         db.query(Page).filter_by(owner_user_id=user_id).update({
             Page.is_selected: False,
             Page.is_connected: False,
@@ -185,6 +211,26 @@ async def oauth_callback(
             existing.last_checked_at = now
             page_tokens[page_id] = page_token
             saved_page_ids.add(page_id)
+
+        candidate_source_ids = {
+            page_id
+            for source in db.query(Source).filter(Source.source_type == "facebook_page").all()
+            if source.access_method.lower() == "meta_graph_api"
+            and (page_id := source_page_id(source)) is not None
+        }
+        verified_feed_page_ids: set[str] = set()
+        feed_errors: dict[str, str] = {}
+        if {"pages_show_list", "pages_read_engagement"}.issubset(granted_permissions):
+            for page_id in candidate_source_ids.intersection(saved_page_ids):
+                try:
+                    feed = await client.get_page_posts(page_id, page_tokens[page_id], limit=1)
+                    if isinstance(feed.get("data"), list):
+                        verified_feed_page_ids.add(page_id)
+                    else:
+                        feed_errors[page_id] = "META_INVALID_PAGE_FEED"
+                except MetaAPIError as exc:
+                    feed_errors[page_id] = exc.code if _SAFE_OAUTH_ERROR_CODE.fullmatch(exc.code) else "META_PAGE_ACCESS_DENIED"
+
         account = db.query(ConnectedAccount).filter_by(user_id=user_id, provider="meta").first()
         encrypted_credentials = encrypt_credentials({
             "user_access_token": user_token,
@@ -209,6 +255,15 @@ async def oauth_callback(
             Page.owner_user_id == user_id,
             Page.external_id.in_(saved_page_ids) if saved_page_ids else Page.external_id == "",
         ).update({Page.token_reference: account.id}, synchronize_session=False)
+        sync_managed_page_sources(
+            db,
+            candidate_page_ids=prior_page_ids.union(saved_page_ids, candidate_source_ids),
+            returned_page_ids=saved_page_ids,
+            feed_verified_page_ids=verified_feed_page_ids,
+            granted_permissions=set(granted_permissions),
+            checked_at=now,
+            feed_errors=feed_errors,
+        )
         audit(db, user_id, "meta_oauth_connected", "connected_account", account.id, {
             "permissions": granted_permissions,
             "page_count": len(saved_page_ids),
@@ -221,7 +276,21 @@ async def oauth_callback(
         db.rollback()
         # Only a stable, non-secret error code crosses the redirect boundary.
         error_code = exc.code if isinstance(exc, MetaAPIError) else "token_storage_error"
-        redirect = _frontend_redirect(locale, status="error", reason=error_code[:64])
+        if not _SAFE_OAUTH_ERROR_CODE.fullmatch(error_code):
+            error_code = "oauth_callback_failed"
+        redirect = _frontend_redirect(locale, status="error", reason=error_code)
+    except HTTPException as exc:
+        db.rollback()
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        error_code = detail.get("code")
+        if error_code not in {"meta_not_configured", "token_encryption_not_configured"}:
+            error_code = "oauth_callback_failed"
+        redirect = _frontend_redirect(locale, status="error", reason=error_code)
+    except Exception as exc:
+        db.rollback()
+        # Log only the exception class; provider responses can contain sensitive data.
+        logger.error("Unexpected Facebook OAuth callback failure (%s)", type(exc).__name__)
+        redirect = _frontend_redirect(locale, status="error", reason="oauth_callback_failed")
     redirect.delete_cookie(OAUTH_COOKIE, path="/api/facebook/oauth/callback")
     return redirect
 

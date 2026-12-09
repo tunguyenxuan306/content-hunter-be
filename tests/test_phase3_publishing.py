@@ -30,6 +30,7 @@ from app.models import (
     ScheduledPost,
     SchedulingSettings,
     Source,
+    SourcePermission,
     User,
 )
 from app.services.scheduling import create_manual_schedule
@@ -208,7 +209,36 @@ def test_meta_oauth_state_permissions_page_selection_and_token_encryption(monkey
     monkeypatch.setattr(settings, "meta_app_id", "app-id")
     monkeypatch.setattr(settings, "meta_app_secret", "app-secret-only-on-server")
     monkeypatch.setattr(settings, "meta_redirect_uri", "https://content.example/api/facebook/oauth/callback")
+    monkeypatch.setattr(settings, "frontend_base_url", "https://content-hunter-fe.vercel.app")
     monkeypatch.setattr(settings, "credential_encryption_key", Fernet.generate_key().decode())
+    db = SessionLocal()
+    try:
+        matched_source = Source(
+            name="Page profile URL",
+            source_url="https://www.facebook.com/profile.php?id=61574309810465",
+            source_type="facebook_page",
+            access_method="meta_graph_api",
+            status="PENDING_AUTHORIZATION",
+        )
+        mismatched_source = Source(
+            name="Unverified Page URL",
+            source_url="https://www.facebook.com/profile.php?id=61574309810466",
+            source_type="facebook_page",
+            access_method="meta_graph_api",
+            status="PENDING_AUTHORIZATION",
+        )
+        db.add_all([matched_source, mismatched_source])
+        db.flush()
+        db.add_all([
+            SourcePermission(source_id=matched_source.id, permission="pages_show_list", granted=False),
+            SourcePermission(source_id=matched_source.id, permission="pages_read_engagement", granted=False),
+        ])
+        matched_source_id = matched_source.id
+        mismatched_source_id = mismatched_source.id
+        db.commit()
+    finally:
+        db.close()
+
 
     class FakeMeta:
         async def exchange_code(self, code):
@@ -221,17 +251,23 @@ def test_meta_oauth_state_permissions_page_selection_and_token_encryption(monkey
 
         async def get_permissions(self, access_token):
             return [{"permission": name, "status": "granted"} for name in (
-                "pages_show_list", "pages_manage_posts",
+                "pages_show_list", "pages_read_engagement", "pages_manage_posts",
             )]
 
         async def get_pages(self, access_token):
             return [{
-                "id": "meta-page",
+                "id": "61574309810465",
                 "name": "Authorized Page",
                 "access_token": "private-page-token",
                 "picture": {"data": {"url": "https://example.com/page.png"}},
                 "tasks": ["CREATE_CONTENT"],
             }]
+
+        async def get_page_posts(self, page_id, access_token, *, limit=100, after=None):
+            assert page_id == "61574309810465"
+            assert access_token == "private-page-token"
+            assert limit == 1
+            return {"data": []}
 
     monkeypatch.setattr(facebook, "MetaGraphClient", FakeMeta)
     start = client.post("/api/facebook/oauth/start?locale=en", headers=headers)
@@ -240,26 +276,53 @@ def test_meta_oauth_state_permissions_page_selection_and_token_encryption(monkey
     state = parse_qs(urlparse(authorization_url).query)["state"][0]
     assert "pages_manage_posts" in parse_qs(urlparse(authorization_url).query)["scope"][0]
     invalid = client.get("/api/facebook/oauth/callback?code=authorization-code&state=wrong", follow_redirects=False)
-    assert invalid.status_code == 400
+    assert invalid.status_code == 303
+    assert invalid.headers["location"] == (
+        "https://content-hunter-fe.vercel.app/vi/settings/facebook"
+        "?status=error&reason=invalid_oauth_state"
+    )
     callback = client.get(
         f"/api/facebook/oauth/callback?code=authorization-code&state={state}",
         follow_redirects=False,
     )
     assert callback.status_code == 303
+    assert callback.headers["location"] == (
+        "https://content-hunter-fe.vercel.app/en/settings/facebook?status=connected"
+    )
     assert "private-user-token" not in callback.headers["location"]
     client.cookies.set(facebook.OAUTH_COOKIE, state, path="/api/facebook/oauth/callback")
     replay = client.get(
         f"/api/facebook/oauth/callback?code=authorization-code&state={state}",
         follow_redirects=False,
     )
-    assert replay.status_code == 400
+    assert replay.status_code == 303
+    assert replay.headers["location"] == (
+        "https://content-hunter-fe.vercel.app/vi/settings/facebook"
+        "?status=error&reason=invalid_oauth_state"
+    )
+
+    denied_start = client.post("/api/facebook/oauth/start?locale=en", headers=headers)
+    denied_state = parse_qs(urlparse(denied_start.json()["authorization_url"]).query)["state"][0]
+    denied_url = (
+        "/api/facebook/oauth/callback?error=access_denied&error_description=private&state="
+        f"{denied_state}"
+    )
+    denied = client.get(
+        denied_url,
+        follow_redirects=False,
+    )
+    assert denied.status_code == 303
+    assert denied.headers["location"] == (
+        "https://content-hunter-fe.vercel.app/en/settings/facebook?status=denied"
+    )
+    assert "private" not in denied.headers["location"]
 
     state_response = client.get("/api/facebook/status", headers=headers)
     assert state_response.status_code == 200
     payload = state_response.json()
     assert payload["permissions"] == [
         {"name": "pages_show_list", "granted": True},
-        {"name": "pages_read_engagement", "granted": False},
+        {"name": "pages_read_engagement", "granted": True},
         {"name": "pages_manage_posts", "granted": True},
     ]
     page_id = payload["pages"][0]["id"]
@@ -270,7 +333,20 @@ def test_meta_oauth_state_permissions_page_selection_and_token_encryption(monkey
         assert "private-user-token" not in account.encrypted_credentials
         assert "private-page-token" not in account.encrypted_credentials
         decrypted = decrypt_credentials(account.encrypted_credentials)
-        assert decrypted["page_tokens"]["meta-page"] == "private-page-token"
+        assert decrypted["page_tokens"]["61574309810465"] == "private-page-token"
+        matched_source = db.get(Source, matched_source_id)
+        assert matched_source.external_id == "61574309810465"
+        assert matched_source.status == "CONNECTED"
+        assert matched_source.error_message is None
+        matched_permissions = {
+            row.permission: row.granted
+            for row in db.query(SourcePermission).filter_by(source_id=matched_source.id).all()
+        }
+        assert matched_permissions == {"pages_show_list": True, "pages_read_engagement": True}
+        mismatched_source = db.get(Source, mismatched_source_id)
+        assert mismatched_source.external_id is None
+        assert mismatched_source.status == "PENDING_AUTHORIZATION"
+        assert "did not return this Page" in mismatched_source.error_message
     finally:
         db.close()
     db = SessionLocal()
@@ -312,6 +388,75 @@ def test_meta_oauth_state_permissions_page_selection_and_token_encryption(monkey
         page = db.get(Page, uuid.UUID(page_id))
         page.is_selected = False
         db.commit()
+    finally:
+        db.close()
+
+
+def test_meta_oauth_keeps_profile_source_pending_when_read_permission_is_missing(monkeypatch):
+    _, headers = register_admin()
+    monkeypatch.setattr(settings, "meta_app_id", "app-id")
+    monkeypatch.setattr(settings, "meta_app_secret", "app-secret-only-on-server")
+    monkeypatch.setattr(settings, "meta_redirect_uri", "https://content.example/api/facebook/oauth/callback")
+    monkeypatch.setattr(settings, "frontend_base_url", "https://content-hunter-fe.vercel.app")
+    monkeypatch.setattr(settings, "credential_encryption_key", Fernet.generate_key().decode())
+    db = SessionLocal()
+    try:
+        source = Source(
+            name="Read permission missing",
+            source_url="https://www.facebook.com/profile.php?id=61574309810465",
+            source_type="facebook_page",
+            access_method="meta_graph_api",
+            status="PENDING_AUTHORIZATION",
+        )
+        db.add(source)
+        db.flush()
+        source_id = source.id
+        db.commit()
+    finally:
+        db.close()
+
+    class FakeMeta:
+        async def exchange_code(self, code):
+            return {"access_token": "private-user-token", "expires_in": 3600}
+
+        async def get_user(self, access_token):
+            return {"id": "meta-user"}
+
+        async def get_permissions(self, access_token):
+            return [
+                {"permission": "pages_show_list", "status": "granted"},
+                {"permission": "pages_manage_posts", "status": "granted"},
+            ]
+
+        async def get_pages(self, access_token):
+            return [{
+                "id": "61574309810465",
+                "name": "Authorized Page",
+                "access_token": "private-page-token",
+                "tasks": ["CREATE_CONTENT"],
+            }]
+
+    monkeypatch.setattr(facebook, "MetaGraphClient", FakeMeta)
+    start = client.post("/api/facebook/oauth/start?locale=vi", headers=headers)
+    state = parse_qs(urlparse(start.json()["authorization_url"]).query)["state"][0]
+    callback = client.get(
+        f"/api/facebook/oauth/callback?code=authorization-code&state={state}",
+        follow_redirects=False,
+    )
+    assert callback.status_code == 303
+    assert callback.headers["location"].endswith("?status=missing_permissions")
+
+    db = SessionLocal()
+    try:
+        source = db.get(Source, source_id)
+        assert source.external_id == "61574309810465"
+        assert source.status == "PENDING_AUTHORIZATION"
+        assert "pages_read_engagement" in source.error_message
+        permissions = {
+            row.permission: row.granted
+            for row in db.query(SourcePermission).filter_by(source_id=source.id).all()
+        }
+        assert permissions == {"pages_show_list": True, "pages_read_engagement": False}
     finally:
         db.close()
 
