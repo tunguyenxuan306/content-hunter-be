@@ -10,6 +10,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 from ..core.config import settings
 
+MAX_META_PAGE_PHOTO_BYTES = 10 * 1024 * 1024
+
 
 class _MetaURLLogFilter(logging.Filter):
     sensitive_query_parameters = {
@@ -318,7 +320,7 @@ class MetaGraphPublisher(MetaPublisher):
             item = media[0]
             if item.mime_type not in {"image/jpeg", "image/png"}:
                 raise ValueError("Meta Page photo publishing supports JPEG and PNG images only.")
-            if len(item.content) > 4 * 1024 * 1024 or (item.mime_type == "image/png" and len(item.content) > 1024 * 1024):
+            if len(item.content) > MAX_META_PAGE_PHOTO_BYTES:
                 raise ValueError("The selected image exceeds Meta's documented Page photo size limit.")
             payload = await self.client.request_json(
                 "POST",
@@ -333,7 +335,7 @@ class MetaGraphPublisher(MetaPublisher):
             for item in media:
                 if item.mime_type not in {"image/jpeg", "image/png"}:
                     raise ValueError("Meta multi-photo publishing supports JPEG and PNG images only.")
-                if len(item.content) > 4 * 1024 * 1024 or (item.mime_type == "image/png" and len(item.content) > 1024 * 1024):
+                if len(item.content) > MAX_META_PAGE_PHOTO_BYTES:
                     raise ValueError("A selected image exceeds Meta's documented Page photo size limit.")
                 uploaded = await self.client.request_json(
                     "POST",

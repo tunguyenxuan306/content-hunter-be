@@ -34,7 +34,7 @@ router = APIRouter(prefix="/api/facebook", tags=["facebook"])
 logger = logging.getLogger(__name__)
 OAUTH_COOKIE = "content_hunter_meta_oauth"
 OAUTH_SCOPES = ("pages_show_list", "pages_read_engagement", "pages_read_user_content", "pages_manage_posts")
-REQUIRED_PUBLISH_SCOPES = {"pages_show_list", "pages_manage_posts"}
+REQUIRED_PUBLISH_SCOPES = {"pages_show_list", "pages_read_engagement", "pages_manage_posts"}
 _SAFE_OAUTH_ERROR_CODE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 

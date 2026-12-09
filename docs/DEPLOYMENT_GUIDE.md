@@ -20,7 +20,10 @@ This guide reflects repository configuration and the URLs supplied for the proje
 - Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`.
 - Health endpoint: `/api/health`; it checks PostgreSQL and, in production, Redis reachability.
 - Set `FRONTEND_BASE_URL=https://content-hunter-fe.vercel.app` and exact `META_REDIRECT_URI=https://content-hunter-fe.vercel.app/api/facebook/oauth/callback`.
-- Run the Celery worker and Beat as separate Render services using the same database/Redis configuration. Their live status was not checked.
+- The web service runs Alembic before Uvicorn. The separate Celery Worker and Beat services start through `python -m scripts.run_worker worker` and `python -m scripts.run_worker beat`; each waits up to five minutes for PostgreSQL's `alembic_version` to reach the current Alembic head before starting Celery.
+- Worker and Beat reference the web service's `DATABASE_URL`, `JWT_SECRET`, `CREDENTIAL_ENCRYPTION_KEY`, Meta app credentials, Graph API version, frontend URL, and S3 settings, plus the Redis Key Value connection string. Secret values are service references, not literals in either manifest. `META_PUBLISHING_ENABLED` and `META_PUBLIC_PAGE_ACCESS_ENABLED` are explicitly false on all services.
+- The GitHub Actions workflow `.github/workflows/backend-postgres-tests.yml` runs all backend tests against its own ephemeral `content_hunter_test` PostgreSQL 16 service. It does not configure `DATABASE_URL`; the test guard also refuses matching app/test database names, including host aliases.
+- Worker/Beat production health and the Render manifest deployment were not checked. No production service was changed in this review.
 
 ## Release checks
 

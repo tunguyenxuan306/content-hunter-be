@@ -216,7 +216,7 @@ def _process_schedule(schedule_id: UUID | None = None) -> bool:
             db.commit()
             return False
         permissions = set(account.granted_permissions or [])
-        if not {"pages_show_list", "pages_manage_posts"}.issubset(permissions):
+        if not {"pages_show_list", "pages_read_engagement", "pages_manage_posts"}.issubset(permissions):
             _finish_failure(
                 db, schedule, post, page, attempt,
                 code="FACEBOOK_PERMISSION_MISSING",

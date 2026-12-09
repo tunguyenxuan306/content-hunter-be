@@ -43,6 +43,8 @@ services:
         sync: false
       - key: META_REDIRECT_URI
         sync: false
+      - key: META_GRAPH_API_VERSION
+        value: v27.0
 
   - type: worker
     name: content-hunter-worker
@@ -85,6 +87,21 @@ services:
           name: content-hunter-be
           type: web
           envVarKey: META_APP_SECRET
+      - key: META_REDIRECT_URI
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: META_REDIRECT_URI
+      - key: META_GRAPH_API_VERSION
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: META_GRAPH_API_VERSION
+      - key: FRONTEND_BASE_URL
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: FRONTEND_BASE_URL
       - key: S3_ENDPOINT_URL
         fromService:
           name: content-hunter-be
@@ -106,6 +123,8 @@ services:
           type: web
           envVarKey: S3_BUCKET
       - key: META_PUBLISHING_ENABLED
+        value: "false"
+      - key: META_PUBLIC_PAGE_ACCESS_ENABLED
         value: "false"
 
   - type: worker
@@ -129,6 +148,65 @@ services:
           name: content-hunter-redis
           type: keyvalue
           property: connectionString
+      - key: JWT_SECRET
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: JWT_SECRET
+      - key: CREDENTIAL_ENCRYPTION_KEY
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: CREDENTIAL_ENCRYPTION_KEY
+      - key: META_APP_ID
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: META_APP_ID
+      - key: META_APP_SECRET
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: META_APP_SECRET
+      - key: META_REDIRECT_URI
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: META_REDIRECT_URI
+      - key: META_GRAPH_API_VERSION
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: META_GRAPH_API_VERSION
+      - key: FRONTEND_BASE_URL
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: FRONTEND_BASE_URL
+      - key: S3_ENDPOINT_URL
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: S3_ENDPOINT_URL
+      - key: S3_ACCESS_KEY
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: S3_ACCESS_KEY
+      - key: S3_SECRET_KEY
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: S3_SECRET_KEY
+      - key: S3_BUCKET
+        fromService:
+          name: content-hunter-be
+          type: web
+          envVarKey: S3_BUCKET
+      - key: META_PUBLISHING_ENABLED
+        value: "false"
+      - key: META_PUBLIC_PAGE_ACCESS_ENABLED
+        value: "false"
 
   - type: keyvalue
     name: content-hunter-redis

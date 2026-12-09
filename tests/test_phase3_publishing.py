@@ -358,10 +358,11 @@ def test_meta_oauth_state_permissions_page_selection_and_token_encryption(monkey
         db.close()
     missing_permission = client.post("/api/facebook/pages/select", headers=headers, json={"page_id": page_id})
     assert missing_permission.status_code == 403
+    assert "pages_read_engagement" in missing_permission.json()["error"]["message"]["missing_permissions"]
     db = SessionLocal()
     try:
         account = db.query(ConnectedAccount).filter_by(user_id=user_id, provider="meta").one()
-        account.granted_permissions = ["pages_show_list", "pages_manage_posts"]
+        account.granted_permissions = ["pages_show_list", "pages_read_engagement", "pages_manage_posts"]
         db.commit()
     finally:
         db.close()
@@ -714,6 +715,32 @@ def test_mocked_meta_publish_and_ambiguous_result_never_retry_automatically(monk
     _, headers = register_admin()
     retry = client.post(f"/api/schedule/{schedule_id}/retry", headers=headers)
     assert retry.status_code == 409
+
+
+def test_worker_rejects_page_missing_feed_publishing_permission(monkeypatch):
+    ids = seed_page_post()
+    schedule_id = add_due_schedule(ids)
+    db = SessionLocal()
+    try:
+        account = db.query(ConnectedAccount).filter_by(user_id=ids["user_id"], provider="meta").one()
+        account.granted_permissions = ["pages_show_list", "pages_manage_posts"]
+        db.commit()
+    finally:
+        db.close()
+
+    def publisher_must_not_run():
+        raise AssertionError("A Meta publish request must not run without pages_read_engagement")
+
+    monkeypatch.setattr(tasks, "create_publisher", publisher_must_not_run)
+    assert tasks._process_schedule(schedule_id) is False
+    db = SessionLocal()
+    try:
+        schedule = db.get(ScheduledPost, schedule_id)
+        attempt = db.query(PublishLog).filter_by(scheduled_post_id=schedule_id).one()
+        assert schedule.status == "FAILED"
+        assert attempt.error_code == "FACEBOOK_PERMISSION_MISSING"
+    finally:
+        db.close()
 
 
 def test_definite_meta_failure_is_recorded_and_safe_retry_is_accepted(monkeypatch):

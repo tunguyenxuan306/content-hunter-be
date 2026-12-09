@@ -8,6 +8,7 @@ __pycache__/
 private_media/
 phase2_test_media/
 .pytest_cache/
+# Celery Beat's local shelve database is runtime state, never source.
 celerybeat-schedule*
 backups/
 *.log
