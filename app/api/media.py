@@ -197,6 +197,8 @@ async def upload_media(
 @router.patch("/{asset_id}")
 def update_media(asset_id: uuid.UUID, payload: MediaUpdate, db: Session = Depends(get_db), user=Depends(get_current_user)):
     asset = require_owned_record(db, MediaAsset, asset_id, user)
+    if asset.is_deleted:
+        raise HTTPException(404, "Media not found")
     if not payload.model_fields_set:
         raise HTTPException(422, "At least one media field must be updated")
     affected_posts: dict[str, Post] = {}
@@ -261,17 +263,25 @@ def delete_media(asset_id: uuid.UUID, db: Session = Depends(get_db), user=Depend
     asset = require_owned_record(db, MediaAsset, asset_id, user)
     if asset.post_id:
         raise HTTPException(409, "Remove this image from its post before deleting it")
+    if not asset.is_deleted:
+        # Commit the logical deletion first. If the storage request or a later
+        # database operation fails, an active media record never points at an
+        # object that has already been permanently removed.
+        asset.is_deleted = True
+        db.commit()
     try:
         delete_media_objects(asset.object_key, asset.thumbnail_key)
     except PersistentStorageUnavailable as exc:
         raise HTTPException(503, "Persistent media storage is not configured.") from exc
-    asset.is_deleted = True
-    db.commit()
+    # DELETE is idempotent for an already soft-deleted asset, so callers may
+    # retry cleanup after a partial or failed object-store deletion.
 
 
 @router.get("/{asset_id}/{variant}")
 def get_media_file(asset_id: uuid.UUID, variant: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     asset = require_owned_record(db, MediaAsset, asset_id, user)
+    if asset.is_deleted:
+        raise HTTPException(404, "Media not found")
     if variant not in {"file", "thumbnail"}:
         raise HTTPException(404, "Media variant not found")
     if variant == "thumbnail" and not asset.thumbnail_key:

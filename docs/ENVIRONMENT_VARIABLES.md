@@ -21,7 +21,7 @@ Names below are taken from application/deployment code and deployment manifests.
 | `META_PUBLISHING_ENABLED` | Keep false until an administrator approves production publishing. |
 | `META_PUBLIC_PAGE_ACCESS_ENABLED` | Keep false unless the app has the required PPCA approval and verified endpoint capability. |
 | `TIMEZONE` | Scheduler/system timezone. |
-| `MEDIA_STORAGE_PATH`, `S3_ENDPOINT_URL`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_BUCKET` | Media storage configuration; use a durable object store for multi-instance production. |
+| `MEDIA_STORAGE_PATH`, `S3_ENDPOINT_URL`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_BUCKET` | Media storage configuration; use a durable object store for multi-instance production. For S3-compatible providers, set the provider's endpoint and signing region. |
 
 ## Vercel frontend
 

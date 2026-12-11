@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 from sqlalchemy import and_, update
@@ -23,7 +24,13 @@ from ..models import (
 )
 from ..services.notifications import audit, notify_user
 from ..services.automation_control import automation_control, publishing_is_stopped
-from ..services.scheduling import as_aware_utc, auto_schedule_approved, publication_snapshot
+from ..services.scheduling import (
+    _is_source_page_destination,
+    as_aware_utc,
+    auto_schedule_approved,
+    publication_snapshot,
+    source_text_is_unedited,
+)
 from ..services.storage import read_media
 from ..services.token_vault import TokenVaultError, decrypt_credentials
 from ..services.source_adapters import collect_meta_page, page_id_for_source
@@ -108,9 +115,11 @@ def _claim_schedule(db: Session, schedule_id: UUID | None = None) -> tuple[Sched
     if publishing_is_stopped(db):
         return None
     now = datetime.now(timezone.utc)
+    fresh_after = now - timedelta(minutes=settings.schedule_lateness_grace_minutes)
     query = db.query(ScheduledPost.id).filter(
         ScheduledPost.status == "QUEUED",
         ScheduledPost.scheduled_at <= now,
+        ScheduledPost.scheduled_at >= fresh_after,
     )
     if schedule_id:
         query = query.filter(ScheduledPost.id == schedule_id)
@@ -125,6 +134,7 @@ def _claim_schedule(db: Session, schedule_id: UUID | None = None) -> tuple[Sched
             ScheduledPost.id == target_id,
             ScheduledPost.status == "QUEUED",
             ScheduledPost.scheduled_at <= now,
+            ScheduledPost.scheduled_at >= fresh_after,
         )
         .values(
             status="PUBLISHING",
@@ -185,11 +195,29 @@ def _process_schedule(schedule_id: UUID | None = None) -> bool:
             )
             db.commit()
             return False
+        if source_text_is_unedited(post.original_content, post.edited_content):
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="SOURCE_TEXT_UNCHANGED",
+                message="The scheduled content is unchanged from the source and was blocked before sending.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
         if not page or not page.is_selected or not page.is_connected or page.connection_status != "CONNECTED":
             _finish_failure(
                 db, schedule, post, page, attempt,
                 code="FACEBOOK_PAGE_NOT_CONNECTED",
                 message="The selected Facebook Page is disconnected or no longer authorized.",
+                ambiguous=False,
+            )
+            db.commit()
+            return False
+        if _is_source_page_destination(db, post, page):
+            _finish_failure(
+                db, schedule, post, page, attempt,
+                code="SOURCE_PAGE_DESTINATION_FORBIDDEN",
+                message="The publishing destination is the Facebook Page used as this post's source.",
                 ambiguous=False,
             )
             db.commit()
@@ -393,10 +421,28 @@ def publish_scheduled_post(schedule_id: str):
 def publish_due_posts():
     db = SessionLocal()
     try:
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(minutes=settings.schedule_lateness_grace_minutes)
+        overdue = db.query(ScheduledPost).filter(
+            ScheduledPost.status == "QUEUED", ScheduledPost.scheduled_at < cutoff
+        ).all()
+        for item in overdue:
+            item.status = "MISSED"
+            item.claim_token = None; item.claimed_at = None
+            post = db.get(Post, item.post_id)
+            if post and post.status == "SCHEDULED": post.status = "APPROVED"
+            page = db.get(Page, item.page_id)
+            owner_id = item.owner_user_id or (page.owner_user_id if page else None)
+            notify_user(db, owner_id, "schedule_missed", "workspace.publishing.missed", {
+                "scheduled_at": item.scheduled_at.isoformat(),
+            }, entity_id=item.id, dedupe_key=f"schedule-missed:{item.id}")
+            audit(db, owner_id, "scheduled_post_missed", "scheduled_post", item.id, {})
+        db.commit()
         due_ids = [
             row[0] for row in db.query(ScheduledPost.id).filter(
                 ScheduledPost.status == "QUEUED",
-                ScheduledPost.scheduled_at <= datetime.now(timezone.utc),
+                ScheduledPost.scheduled_at <= now,
+                ScheduledPost.scheduled_at >= cutoff,
             ).order_by(ScheduledPost.scheduled_at.asc()).limit(100).all()
         ]
     finally:
@@ -512,19 +558,50 @@ def scan_source_job(job_id: str):
     """Collect one source through Meta Graph API and persist only new text posts."""
     db = SessionLocal()
     try:
-        job = db.get(ScanJob, UUID(job_id))
+        parsed_job_id = UUID(job_id)
+        now = datetime.now(timezone.utc)
+        lease_token = uuid4().hex
+        claimed = db.execute(
+            update(ScanJob)
+            .where(ScanJob.id == parsed_job_id, ScanJob.status == "QUEUED", ScanJob.attempt_count < 3,
+                   (ScanJob.next_retry_at.is_(None) | (ScanJob.next_retry_at <= now)))
+            .values(status="RUNNING", started_at=now, error_message=None,
+                    attempt_count=ScanJob.attempt_count + 1, lease_token=lease_token,
+                    lease_expires_at=now + timedelta(seconds=90))
+        )
+        if claimed.rowcount != 1:
+            db.rollback()
+            existing = db.get(ScanJob, parsed_job_id)
+            return {"status": existing.status if existing else "missing_job"}
+        db.commit()
+        job = db.get(ScanJob, parsed_job_id)
         if not job:
             return {"status": "missing_job"}
+        # Keep the PostgreSQL lease alive while a potentially slow upstream scan runs.
+        lease_stop = threading.Event()
+        def renew_lease():
+            while not lease_stop.wait(20):
+                lease_db = SessionLocal()
+                try:
+                    changed = lease_db.execute(update(ScanJob).where(
+                        ScanJob.id == parsed_job_id, ScanJob.status == "RUNNING", ScanJob.lease_token == lease_token
+                    ).values(lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=90)))
+                    lease_db.commit()
+                    if changed.rowcount != 1: return
+                except Exception:
+                    lease_db.rollback(); return
+                finally: lease_db.close()
+        lease_thread = threading.Thread(target=renew_lease, daemon=True)
+        lease_thread.start()
         source = db.get(Source, job.source_id)
         if not source or not source.enabled:
             job.status = "BLOCKED"
             job.error_message = "Nguồn không tồn tại hoặc đã tắt."
             job.completed_at = datetime.now(timezone.utc)
+            lease_stop.set(); lease_thread.join(timeout=2)
+            job.lease_token = None; job.lease_expires_at = None
             db.commit()
             return {"status": job.status}
-        job.status = "RUNNING"
-        job.error_message = None
-        db.commit()
         try:
             if source.source_type == "facebook_group":
                 raise RuntimeError("Không hỗ trợ quét Facebook Group.")
@@ -579,7 +656,8 @@ def scan_source_job(job_id: str):
                 source.status = "PENDING_AUTHORIZATION"
                 job.status = "BLOCKED"
             elif exc.rate_limited:
-                job.status = "RATE_LIMITED"
+                job.status = "QUEUED" if job.attempt_count < 3 else "RATE_LIMITED"
+                job.next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=min(30 * (2 ** (job.attempt_count - 1)), 300)) if job.status == "QUEUED" else None
                 message = "Meta API đang giới hạn tốc độ. Hãy đợi chu kỳ quét tiếp theo trước khi thử lại."
             else:
                 job.status = "FAILED"
@@ -589,13 +667,24 @@ def scan_source_job(job_id: str):
         except Exception as exc:
             message = str(exc)[:2000]
             pending_ppca = source.source_type == "external" and ("PPCA" in message or "System User token" in message)
+            retry = not pending_ppca and job.attempt_count < 3
             source.status = "PENDING_PPCA" if pending_ppca else "ERROR"
             job.status = "BLOCKED" if pending_ppca or "quyền" in message.lower() else "FAILED"
             source.error_message = message
+            if retry and job.status == "FAILED":
+                job.status = "QUEUED"
+                job.next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=min(30 * (2 ** (job.attempt_count - 1)), 300))
             job.error_message = message
         finally:
             if job.status not in {"QUEUED", "RUNNING"}:
                 job.completed_at = datetime.now(timezone.utc)
+            lease_stop.set(); lease_thread.join(timeout=2)
+        owns_lease = db.execute(update(ScanJob).where(
+            ScanJob.id == parsed_job_id, ScanJob.lease_token == lease_token
+        ).values(lease_token=None, lease_expires_at=None)).rowcount
+        if owns_lease != 1:
+            db.rollback()
+            return {"status": "lease_lost"}
         db.commit()
         return {"status": job.status, "items_found": job.items_found, "error": job.error_message}
     finally:
@@ -615,7 +704,12 @@ def scan_authorized_sources():
             Source.access_method == "meta_graph_api",
             Source.status.notin_(["UNSUPPORTED", "DISCONNECTED"]),
         ).all()
-        for source in sources:
+        for candidate in sources:
+            # The API scan endpoint takes the same row lock so concurrent
+            # periodic/manual admissions see the first committed active job.
+            source = db.query(Source).filter(Source.id == candidate.id).with_for_update().populate_existing().first()
+            if not source or not source.enabled:
+                continue
             # An external Page must not be polled until PPCA is approved. Managed
             # Pages are still eligible because their Page tokens are separately checked.
             if source.source_type == "external" and not (
@@ -637,16 +731,29 @@ def scan_authorized_sources():
                 continue
             # Don't hammer the queue if a previous scan is still pending/running.
             active = db.query(ScanJob.id).filter(
-                ScanJob.source_id == source.id, ScanJob.status.in_(["QUEUED", "RUNNING"])
+                ScanJob.source_id == source.id, ScanJob.status.in_(["QUEUED", "RUNNING", "NEEDS_REVIEW"])
             ).first()
             if active:
                 continue
             job = ScanJob(source_id=source.id, status="QUEUED", items_found=0)
             db.add(job)
             db.flush()
-            scan_source_job.delay(str(job.id))
+            job_id = str(job.id)
+            job.last_enqueued_at = datetime.now(timezone.utc)
+            # Persist before enqueue: a fast worker must never observe a task
+            # whose ScanJob row is still uncommitted.
+            db.commit()
+            try:
+                scan_source_job.delay(job_id)
+            except Exception:
+                queued_job = db.get(ScanJob, UUID(job_id))
+                if queued_job:
+                    queued_job.status = "QUEUED"
+                    queued_job.error_message = "Could not enqueue source scan; verify Redis and the worker service."
+                    queued_job.last_enqueued_at = None
+                    db.commit()
+                continue
             queued += 1
-        db.commit()
         return {"queued": queued}
     finally:
         db.close()

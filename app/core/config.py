@@ -37,10 +37,12 @@ class Settings(BaseSettings):
     timezone: str = "Asia/Ho_Chi_Minh"
     media_storage_path: str = "./private_media"
     s3_endpoint_url: str = ""
+    s3_region: str = ""
     s3_access_key: str = ""
     s3_secret_key: str = ""
     s3_bucket: str = ""
     max_upload_bytes: int = 10485760
+    schedule_lateness_grace_minutes: int = 5
     ai_content_enabled: bool = False
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"

@@ -20,19 +20,19 @@ def validate_test_database_url(
     candidate = (test_database_url or "").strip()
     if not candidate:
         raise RuntimeError(
-            "Set TEST_DATABASE_URL to a dedicated PostgreSQL test database ending in '_test'."
+            "Set TEST_DATABASE_URL to the dedicated PostgreSQL database named content_hunter_test."
         )
     try:
         test_database = make_url(candidate)
     except Exception:
-        raise RuntimeError("TEST_DATABASE_URL must be a valid PostgreSQL URL ending in '_test'.") from None
+        raise RuntimeError("TEST_DATABASE_URL must be a valid PostgreSQL URL for content_hunter_test.") from None
     if (
         test_database.get_backend_name() != "postgresql"
         or not test_database.database
-        or not test_database.database.lower().endswith("_test")
+        or test_database.database.lower() != "content_hunter_test"
         or not test_database.host
     ):
-        raise RuntimeError("Tests only run against a PostgreSQL host and dedicated database ending in '_test'.")
+        raise RuntimeError("Tests only run against a PostgreSQL host and database named content_hunter_test.")
     if reset_confirmation != "1":
         raise RuntimeError(
             "Set CONTENT_HUNTER_ALLOW_TEST_DB_RESET=1 to confirm that TEST_DATABASE_URL is disposable."

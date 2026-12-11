@@ -12,6 +12,7 @@ from ..db import get_db
 from ..models import Approval, MediaAsset, Post, ScheduledPost, Source, User
 from ..schemas import AIContentRewriteRequest, AIContentRewriteResult, ApprovalDecision, BulkPostAction, PostCreate, PostEdit
 from ..services.ai_editor import AIEditorInvalidResponse, AIEditorUnavailable, rewrite_with_brand
+from ..services.scheduling import source_text_is_unedited
 from ..models import BrandProfile
 from ..services.access import require_owned_record, scope_to_user
 from ..services.notifications import audit
@@ -434,6 +435,8 @@ def _decision(post_id: UUID, decision: str, payload: ApprovalDecision, db: Sessi
     if post.status not in valid_states:
         raise HTTPException(409, "Post is not awaiting this review action")
     media_snapshot = []
+    if decision == "APPROVED" and source_text_is_unedited(post.original_content, post.edited_content):
+        raise HTTPException(409, "Rewrite the source content before approval; source text cannot be approved unchanged")
     if decision == "APPROVED" and post.media_asset_ids:
         ids = [UUID(str(item)) for item in post.media_asset_ids]
         assets = db.query(MediaAsset).filter(

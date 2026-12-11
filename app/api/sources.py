@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 from ..db import get_db
 from ..core.auth import get_current_user
@@ -80,6 +81,9 @@ def list_scan_jobs(
         "items_found": job.items_found,
         "error_message": job.error_message,
         "started_at": job.started_at,
+        "queued_at": job.queued_at,
+        "attempt_count": job.attempt_count,
+        "next_retry_at": job.next_retry_at,
         "completed_at": job.completed_at,
     } for job, source in query.order_by(ScanJob.started_at.desc()).offset(offset).limit(limit).all()]
 
@@ -133,6 +137,10 @@ def delete_source(source_id: UUID, db: Session = Depends(get_db), user=Depends(g
 @router.post("/{source_id}/scan", status_code=202)
 def request_scan(source_id: UUID, db: Session = Depends(get_db), user=Depends(get_current_user)):
     source = require_owned_record(db, Source, source_id, user)
+    # Serialize scan admission against concurrent API requests and Beat jobs.
+    source = db.query(Source).filter(Source.id == source.id).with_for_update().populate_existing().first()
+    if source is None:
+        raise HTTPException(404, "Source not found")
     if not source.enabled:
         raise HTTPException(409, "Disabled sources cannot be scanned")
     if source.source_type == "facebook_group" or source.access_method.lower() == "manual_import":
@@ -167,7 +175,7 @@ def request_scan(source_id: UUID, db: Session = Depends(get_db), user=Depends(ge
         db.refresh(job)
         return job
     active = db.query(ScanJob).filter(
-        ScanJob.source_id == source.id, ScanJob.status.in_(["QUEUED", "RUNNING"])
+        ScanJob.source_id == source.id, ScanJob.status.in_(["QUEUED", "RUNNING", "NEEDS_REVIEW"])
     ).first()
     if active:
         return active
@@ -176,17 +184,70 @@ def request_scan(source_id: UUID, db: Session = Depends(get_db), user=Depends(ge
     db.commit()
     db.refresh(job)
     try:
+        job.last_enqueued_at = datetime.now(timezone.utc)
+        db.commit()
         scan_source_job.delay(str(job.id))
     except Exception as exc:
-        job.status = "FAILED"
+        job.status = "QUEUED"
         job.error_message = "Could not enqueue source scan; verify Redis and the worker service."
-        job.completed_at = datetime.now(timezone.utc)
+        job.last_enqueued_at = None
         audit(db, user.id, "source_scan_enqueue_failed", "scan_job", job.id, {"error_type": type(exc).__name__})
         db.commit()
         raise HTTPException(503, "Không thể đưa tác vụ quét vào hàng đợi. Hãy kiểm tra Redis và Celery Worker.") from exc
     audit(db, user.id, "source_scan_requested", "scan_job", job.id, {"source_id": str(source.id)})
     db.commit()
     return job
+
+
+@router.post("/jobs/{job_id}/recover")
+def recover_legacy_scan_job(
+    job_id: UUID,
+    confirm_worker_stopped: bool = Body(default=False, embed=True),
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    row = db.query(ScanJob, Source).join(Source, Source.id == ScanJob.source_id).filter(
+        ScanJob.id == job_id
+    ).with_for_update().first()
+    if not row or (user.role != "admin" and row[1].owner_user_id != user.id):
+        raise HTTPException(404, "Collection job not found")
+    job, source = row
+    if job.status != "NEEDS_REVIEW" or job.lease_token is not None:
+        raise HTTPException(409, "Only a lease-less legacy job awaiting review can be recovered")
+    if not confirm_worker_stopped:
+        raise HTTPException(422, "Confirm that the previous Worker process has stopped before retrying")
+    if job.attempt_count >= 3:
+        job.status = "FAILED"
+        job.completed_at = datetime.now(timezone.utc)
+        job.error_message = "Legacy scan reached the retry limit; request a new scan after confirming its old worker stopped."
+        db.commit()
+        return {"id": str(job.id), "status": job.status, "enqueued": False}
+    now = datetime.now(timezone.utc)
+    changed = db.execute(update(ScanJob).where(
+        ScanJob.id == job.id,
+        ScanJob.status == "NEEDS_REVIEW",
+        ScanJob.lease_expires_at.is_(None),
+        ScanJob.lease_token.is_(None),
+    ).values(
+        status="QUEUED", queued_at=now, next_retry_at=None, last_enqueued_at=now,
+        completed_at=None, error_message=None,
+    ))
+    if changed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "Scan job changed while it was being recovered")
+    audit(db, user.id, "legacy_scan_recovery_confirmed", "scan_job", job.id, {
+        "source_id": str(source.id), "attempt_count": job.attempt_count,
+    })
+    db.commit()
+    try:
+        scan_source_job.delay(str(job.id))
+    except Exception as exc:
+        db.execute(update(ScanJob).where(
+            ScanJob.id == job.id, ScanJob.status == "QUEUED"
+        ).values(last_enqueued_at=None, error_message="Redis unavailable; the confirmed scan remains pending."))
+        db.commit()
+        raise HTTPException(503, "Scan remains pending; Redis could not accept the task.") from exc
+    return {"id": str(job.id), "status": "QUEUED", "enqueued": True}
 
 
 @router.get("/jobs/{job_id}")

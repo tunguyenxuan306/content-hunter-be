@@ -64,10 +64,10 @@ def test_guard_rejects_test_database_without_reset_confirmation():
         validate_test_database_url(TEST_DATABASE_URL, None, "")
 
 
-def test_guard_rejects_non_test_database_name():
-    with pytest.raises(RuntimeError, match="ending in '_test'"):
+def test_guard_rejects_database_name_other_than_content_hunter_test():
+    with pytest.raises(RuntimeError, match="content_hunter_test"):
         validate_test_database_url(
-            "postgresql+psycopg://test@127.0.0.1:5432/production",
+            "postgresql+psycopg://test@127.0.0.1:5432/another_test",
             None,
             "1",
         )

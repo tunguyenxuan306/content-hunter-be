@@ -329,7 +329,9 @@ class MetaGraphPublisher(MetaPublisher):
                 access_token=access_token,
                 files={"source": (item.file_name, item.content, item.mime_type)},
             )
-            post_id = payload.get("post_id") or payload.get("id")
+            # A photo ID is not proof that a Page post exists. Only Meta's
+            # explicit post_id confirms this single-photo publishing action.
+            post_id = payload.get("post_id")
         else:
             photo_ids: list[str] = []
             for item in media:

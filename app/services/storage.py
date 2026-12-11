@@ -2,6 +2,7 @@ import io
 import uuid
 import warnings
 from pathlib import Path
+from urllib.parse import urlsplit
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -72,6 +73,12 @@ def _client():
         if settings.environment.lower() in {"prod", "production"}:
             raise PersistentStorageUnavailable("Persistent media storage is not configured.")
         return None
+    if settings.s3_endpoint_url:
+        endpoint = urlsplit(settings.s3_endpoint_url)
+        if endpoint.scheme != "https" or not endpoint.netloc:
+            raise PersistentStorageUnavailable("S3-compatible storage requires a valid HTTPS endpoint.")
+        if not settings.s3_region:
+            raise PersistentStorageUnavailable("S3-compatible storage region is not configured.")
     if settings.s3_endpoint_url and not (settings.s3_access_key and settings.s3_secret_key):
         if settings.environment.lower() in {"prod", "production"}:
             raise PersistentStorageUnavailable("S3-compatible storage credentials are incomplete.")
@@ -85,6 +92,7 @@ def _client():
     return boto3.client(
         "s3",
         endpoint_url=settings.s3_endpoint_url or None,
+        region_name=settings.s3_region or None,
         aws_access_key_id=settings.s3_access_key or None,
         aws_secret_access_key=settings.s3_secret_key or None,
     )

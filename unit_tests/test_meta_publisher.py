@@ -36,6 +36,26 @@ def test_single_photo_uses_page_photos_edge_and_requires_meta_post_id():
     assert b"jpeg-bytes" in requests[0].content
 
 
+def test_single_photo_id_without_page_post_id_is_not_treated_as_published():
+    async def handler(_request):
+        return httpx.Response(200, json={"id": "photo-id"})
+
+    publisher = MetaGraphPublisher(MetaGraphClient(
+        api_version="v27.0",
+        transport=httpx.MockTransport(handler),
+    ))
+    with pytest.raises(MetaAPIError) as error:
+        asyncio.run(publisher.publish(
+            "page-id",
+            "private-page-token",
+            "Photo caption",
+            [PublishMedia("photo.jpg", "image/jpeg", b"jpeg-bytes")],
+        ))
+
+    assert error.value.code == "META_POST_ID_MISSING"
+    assert error.value.ambiguous is True
+
+
 def test_multiple_photos_are_uploaded_unpublished_then_attached_to_one_feed_post():
     requests = []
 

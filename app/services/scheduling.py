@@ -2,7 +2,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import and_, func, update
 from sqlalchemy.orm import Session
-from ..models import ConnectedAccount, MediaAsset, Page, Post, ScheduledPost, SchedulingSettings
+from ..models import ConnectedAccount, MediaAsset, Page, Post, ScheduledPost, SchedulingSettings, Source
+from .facebook_sources import source_page_id
 
 ACTIVE_SCHEDULE_STATES = ("QUEUED", "PUBLISHING", "PUBLISHED", "UNKNOWN", "NEEDS_RECONCILIATION")
 PUBLISHING_STATES = ("QUEUED", "PUBLISHING")
@@ -16,6 +17,14 @@ def as_utc(value: datetime) -> datetime:
 
 def as_aware_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def source_text_is_unedited(original_content: str, edited_content: str | None) -> bool:
+    original = " ".join((original_content or "").split()).casefold()
+    if not original:
+        return False
+    edited = " ".join((edited_content or "").split()).casefold()
+    return not edited or edited == original
 
 
 def settings_for(db: Session, user_id) -> SchedulingSettings:
@@ -54,6 +63,8 @@ def selected_page(db: Session) -> Page | None:
 
 
 def publication_snapshot(db: Session, post: Post) -> tuple[str, list[dict]]:
+    if source_text_is_unedited(post.original_content, post.edited_content):
+        raise ValueError("Rewrite the source content before scheduling; source text cannot be published unchanged")
     message = post.edited_content if post.edited_content is not None else post.original_content
     tags = []
     for tag in post.hashtags or []:
@@ -88,6 +99,22 @@ def publication_snapshot(db: Session, post: Post) -> tuple[str, list[dict]]:
         "sha256": assets_by_id[identifier].sha256,
     } for identifier in asset_ids]
     return message, snapshot
+
+
+def _is_source_page_destination(db: Session, post: Post, page: Page) -> bool:
+    source = db.get(Source, post.source_id)
+    if not source:
+        return False
+    reads_facebook_page = source.source_type == "facebook_page" or (
+        source.source_type == "external" and source.access_method.lower() == "meta_graph_api"
+    )
+    source_id = source_page_id(source) if reads_facebook_page else None
+    return bool(source_id and page.external_id and source_id == page.external_id.strip())
+
+
+def _ensure_destination_is_not_source(db: Session, post: Post, page: Page) -> None:
+    if _is_source_page_destination(db, post, page):
+        raise ValueError("The publishing destination cannot be the Facebook Page used as this post's source")
 
 
 def _lock_daily_settings(db: Session, row: SchedulingSettings) -> None:
@@ -169,10 +196,11 @@ def _next_available_slot(
 
 
 def _schedule_post(db: Session, post: Post, page: Page, row: SchedulingSettings, scheduled_at: datetime, owner_user_id):
+    _ensure_destination_is_not_source(db, post, page)
     message, media = publication_snapshot(db, post)
     existing = db.query(ScheduledPost).filter_by(post_id=post.id).first()
     if existing:
-        if existing.status != "CANCELLED":
+        if existing.status not in {"CANCELLED", "MISSED"}:
             raise ValueError("This post already has a publishing record; use retry or reconciliation instead")
         existing.page_id = page.id
         existing.owner_user_id = owner_user_id
@@ -213,6 +241,7 @@ def create_manual_schedule(
 ) -> ScheduledPost:
     if post.status != "APPROVED" or post.deleted_at is not None:
         raise ValueError("Only active approved posts may be scheduled")
+    _ensure_destination_is_not_source(db, post, page)
     _lock_daily_settings(db, row)
     normalized_time = validate_manual_slot(
         db, page, row, scheduled_at, override_rules=override_rules
@@ -243,6 +272,8 @@ def auto_schedule_approved(db: Session, user_id, post_ids: list | None = None) -
     scheduled: list[ScheduledPost] = []
     cursor = datetime.now(timezone.utc)
     for post in candidates:
+        if _is_source_page_destination(db, post, page):
+            continue
         existing = db.query(ScheduledPost).filter_by(post_id=post.id).first()
         if existing and existing.status != "CANCELLED":
             continue

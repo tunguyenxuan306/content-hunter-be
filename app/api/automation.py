@@ -8,6 +8,7 @@ from ..schemas import EmergencyStopUpdate
 from ..core.config import settings
 from ..services.automation_control import automation_control
 from ..services.notifications import audit
+from ..services.background_runtime import heartbeat_snapshot
 
 router = APIRouter(prefix="/api/automation", tags=["automation"])
 RESUME_CONFIRMATION = "RESUME PUBLISHING"
@@ -19,10 +20,11 @@ def read_automation_control(
     _user: User = Depends(get_current_user),
 ):
     row = automation_control(db)
+    heartbeats = heartbeat_snapshot(db.connection())
     # Missing migration/control row must never appear as an enabled system.
     if row is None:
-        return {"available": False, "emergency_stop": True, "publishing_enabled": settings.meta_publishing_enabled, "updated_at": None}
-    return {"available": True, "emergency_stop": row.emergency_stop, "publishing_enabled": settings.meta_publishing_enabled, "updated_at": row.updated_at}
+        return {"available": False, "emergency_stop": True, "publishing_enabled": settings.meta_publishing_enabled, "updated_at": None, **heartbeats}
+    return {"available": True, "emergency_stop": row.emergency_stop, "publishing_enabled": settings.meta_publishing_enabled, "updated_at": row.updated_at, **heartbeats}
 
 
 @router.put("/emergency-stop")

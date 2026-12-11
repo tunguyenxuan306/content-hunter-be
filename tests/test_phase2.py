@@ -67,6 +67,22 @@ def test_source_crud_and_unsupported_group_status():
     assert client.get(f"/api/sources/{created['id']}", headers=headers).status_code == 200
 
 
+def test_repeated_manual_scan_requests_reuse_active_job(monkeypatch):
+    headers = account()
+    created = source(headers, source_type="external", access_method="meta_graph_api")
+    monkeypatch.setattr(settings, "meta_public_page_access_enabled", True)
+    monkeypatch.setattr(settings, "meta_public_content_system_user_token", "test-only-token")
+    queued = []
+    monkeypatch.setattr("app.api.sources.scan_source_job.delay", lambda job_id: queued.append(job_id))
+
+    first = client.post(f"/api/sources/{created['id']}/scan", headers=headers)
+    second = client.post(f"/api/sources/{created['id']}/scan", headers=headers)
+
+    assert first.status_code == second.status_code == 202
+    assert first.json()["id"] == second.json()["id"]
+    assert queued == [first.json()["id"]]
+
+
 def test_editor_can_manage_only_their_own_manual_sources():
     email = f"{uuid.uuid4().hex}@example.com"
     password = "StrongPassword123!"
@@ -390,3 +406,31 @@ def test_approval_is_required_and_api_requires_authentication():
         "scheduled_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
     })
     assert response.status_code == 409
+
+
+def test_source_text_cannot_be_approved_until_it_is_rewritten():
+    headers = account()
+    origin = source(headers)
+    original = "The same source text must never be approved for reposting."
+    post = client.post("/api/posts", headers=headers, json={
+        "source_id": origin["id"],
+        "external_post_id": "no-verbatim-" + uuid.uuid4().hex,
+        "original_content": original,
+        "source_url": "https://example.com/post",
+        "original_publication_date": datetime.now(timezone.utc).isoformat(),
+    }).json()
+
+    assert client.post(f"/api/posts/{post['id']}/submit-review", headers=headers).status_code == 200
+    rejected = client.post(f"/api/approvals/{post['id']}/approve", headers=headers, json={})
+    assert rejected.status_code == 409
+    assert "Rewrite the source content" in rejected.json()["error"]["message"]
+
+    edited = client.patch(f"/api/posts/{post['id']}", headers=headers, json={
+        "edited_content": "Prepare a fresh, independently written update for your own audience.",
+        "hashtags": [],
+        "expected_version": 0,
+    })
+    assert edited.status_code == 200
+    assert client.post(f"/api/posts/{post['id']}/submit-review", headers=headers).status_code == 200
+    approved = client.post(f"/api/approvals/{post['id']}/approve", headers=headers, json={})
+    assert approved.status_code == 200
