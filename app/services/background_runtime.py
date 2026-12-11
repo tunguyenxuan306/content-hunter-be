@@ -22,11 +22,21 @@ def heartbeat(role: str, instance_id: str, state: str = "online", *, connection=
         conn.execute(statement, params)
 
 def heartbeat_snapshot(conn, stale_seconds: int = 45, offline_seconds: int = 120) -> dict:
+    database_now = conn.execute(text("SELECT CURRENT_TIMESTAMP")).scalar_one()
+    if isinstance(database_now, str):
+        database_now = datetime.fromisoformat(database_now)
+    if database_now.tzinfo is None:
+        database_now = database_now.replace(tzinfo=timezone.utc)
+    database_now = database_now.astimezone(timezone.utc)
     rows = conn.execute(text("SELECT role, instance_id, state, last_seen_at FROM background_process_heartbeats")).mappings()
-    now = datetime.now(timezone.utc)
     result = {}
     for row in rows:
-        age = max(0, (now - row["last_seen_at"].replace(tzinfo=timezone.utc)).total_seconds())
+        last_seen_at = row["last_seen_at"]
+        if isinstance(last_seen_at, str):
+            last_seen_at = datetime.fromisoformat(last_seen_at)
+        if last_seen_at.tzinfo is None:
+            last_seen_at = last_seen_at.replace(tzinfo=timezone.utc)
+        age = max(0, (database_now - last_seen_at.astimezone(timezone.utc)).total_seconds())
         status = "offline" if age > offline_seconds or row["state"] != "online" else "stale" if age > stale_seconds else "online"
         result[row["role"]] = {"status": status, "last_seen_at": row["last_seen_at"], "instance_id": row["instance_id"]}
-    return {role: result.get(role, {"status": "offline", "last_seen_at": None}) for role in ("worker", "beat")}
+    return {role: result.get(role, {"status": "offline", "last_seen_at": None, "instance_id": None}) for role in ("worker", "beat")}

@@ -6,6 +6,7 @@ import subprocess
 import time
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 
 from app.core.config import settings
 from app.services.background_runtime import heartbeat
@@ -22,7 +23,13 @@ CONNECT_ARGS = {
 
 
 def runtime_engine():
-    return create_engine(settings.database_url, pool_pre_ping=True, connect_args=CONNECT_ARGS)
+    database_url = make_url(settings.database_url)
+    if database_url.host and "-pooler" in database_url.host.lower():
+        raise RuntimeError(
+            "Worker/Beat session advisory locks require a direct PostgreSQL connection; "
+            "a transaction-pooled Neon endpoint cannot guarantee lock ownership."
+        )
+    return create_engine(database_url, pool_pre_ping=True, connect_args=CONNECT_ARGS)
 
 
 def try_acquire_lock(connection, lock_id: int) -> bool:

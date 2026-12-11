@@ -9,7 +9,7 @@ from ..core.config import settings
 from ..models import ScanJob, Source, SourcePermission
 from ..services.access import require_owned_record, scope_to_user
 from ..services.notifications import audit
-from ..schemas import SourceCreate, SourceResponse, SourceUpdate
+from ..schemas import ScanJobRecoveryResponse, SourceCreate, SourceResponse, SourceUpdate
 from ..workers.tasks import scan_source_job
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
@@ -199,7 +199,7 @@ def request_scan(source_id: UUID, db: Session = Depends(get_db), user=Depends(ge
     return job
 
 
-@router.post("/jobs/{job_id}/recover")
+@router.post("/jobs/{job_id}/recover", response_model=ScanJobRecoveryResponse)
 def recover_legacy_scan_job(
     job_id: UUID,
     confirm_worker_stopped: bool = Body(default=False, embed=True),
@@ -212,22 +212,35 @@ def recover_legacy_scan_job(
     if not row or (user.role != "admin" and row[1].owner_user_id != user.id):
         raise HTTPException(404, "Collection job not found")
     job, source = row
-    if job.status != "NEEDS_REVIEW" or job.lease_token is not None:
+    if (
+        job.status != "NEEDS_REVIEW"
+        or job.lease_token is not None
+        or job.lease_expires_at is not None
+        or job.completed_at is not None
+    ):
         raise HTTPException(409, "Only a lease-less legacy job awaiting review can be recovered")
+    if not source.enabled:
+        raise HTTPException(409, "A scan job cannot be recovered while its source is disabled")
     if not confirm_worker_stopped:
         raise HTTPException(422, "Confirm that the previous Worker process has stopped before retrying")
     if job.attempt_count >= 3:
         job.status = "FAILED"
         job.completed_at = datetime.now(timezone.utc)
         job.error_message = "Legacy scan reached the retry limit; request a new scan after confirming its old worker stopped."
+        audit(db, user.id, "legacy_scan_recovery_retry_limit_reached", "scan_job", job.id, {
+            "source_id": str(source.id), "attempt_count": job.attempt_count,
+        })
         db.commit()
-        return {"id": str(job.id), "status": job.status, "enqueued": False}
+        return {"id": job.id, "status": job.status, "enqueued": False}
     now = datetime.now(timezone.utc)
     changed = db.execute(update(ScanJob).where(
         ScanJob.id == job.id,
         ScanJob.status == "NEEDS_REVIEW",
         ScanJob.lease_expires_at.is_(None),
         ScanJob.lease_token.is_(None),
+        ScanJob.completed_at.is_(None),
+        ScanJob.attempt_count == job.attempt_count,
+        ScanJob.attempt_count < 3,
     ).values(
         status="QUEUED", queued_at=now, next_retry_at=None, last_enqueued_at=now,
         completed_at=None, error_message=None,
@@ -240,6 +253,8 @@ def recover_legacy_scan_job(
     })
     db.commit()
     try:
+        # Recovery only re-enqueues source collection. Publishing tasks remain
+        # separately guarded by the global Emergency Stop in their own paths.
         scan_source_job.delay(str(job.id))
     except Exception as exc:
         db.execute(update(ScanJob).where(
@@ -247,7 +262,7 @@ def recover_legacy_scan_job(
         ).values(last_enqueued_at=None, error_message="Redis unavailable; the confirmed scan remains pending."))
         db.commit()
         raise HTTPException(503, "Scan remains pending; Redis could not accept the task.") from exc
-    return {"id": str(job.id), "status": "QUEUED", "enqueued": True}
+    return {"id": job.id, "status": "QUEUED", "enqueued": True}
 
 
 @router.get("/jobs/{job_id}")

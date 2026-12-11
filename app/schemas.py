@@ -36,6 +36,27 @@ class EmergencyStopUpdate(BaseModel):
     resume_confirmation: str | None = Field(default=None, max_length=64)
 
 
+class ProcessHeartbeatStatus(BaseModel):
+    status: Literal["online", "stale", "offline"]
+    last_seen_at: datetime | None
+    instance_id: str | None = None
+
+
+class AutomationControlResponse(BaseModel):
+    available: bool
+    emergency_stop: bool
+    publishing_enabled: bool
+    updated_at: datetime | None
+    worker: ProcessHeartbeatStatus
+    beat: ProcessHeartbeatStatus
+
+
+class ScanJobRecoveryResponse(BaseModel):
+    id: uuid.UUID
+    status: Literal["QUEUED", "FAILED"]
+    enqueued: bool
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"

@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from ..core.auth import get_current_user, require_roles
 from ..db import get_db
 from ..models import AutomationControl, User
-from ..schemas import EmergencyStopUpdate
+from ..schemas import AutomationControlResponse, EmergencyStopUpdate
 from ..core.config import settings
 from ..services.automation_control import automation_control
 from ..services.notifications import audit
@@ -14,7 +14,7 @@ router = APIRouter(prefix="/api/automation", tags=["automation"])
 RESUME_CONFIRMATION = "RESUME PUBLISHING"
 
 
-@router.get("/control")
+@router.get("/control", response_model=AutomationControlResponse)
 def read_automation_control(
     db: Session = Depends(get_db),
     _user: User = Depends(get_current_user),
